@@ -13,7 +13,7 @@ import { houseDay } from '../public/house.js';
 
 const TEAM = 'https://test.cloudflareaccess.com', AUD = 'test-aud', SITE = 'https://lightsout.example';
 const TZ = 'America/Los_Angeles', day = houseDay(Date.now(), TZ);
-let script, good, bad, mf; const pushed = [];
+let script, good, bad, mf; const pushed = [], photos = [];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const start = (bindings) => new Miniflare(convertV4MiniflareOptions({
@@ -27,14 +27,16 @@ const start = (bindings) => new Miniflare(convertV4MiniflareOptions({
     const url = new URL(req.url);
     if (url.href === TEAM + '/cdn-cgi/access/certs') return MfResponse.json({ keys: [{ ...(await exportJWK(good.publicKey)), kid: 'k', alg: 'RS256' }] });
     if (url.hostname === 'fcm.googleapis.com') { pushed.push({ url, headers: req.headers, body: Buffer.from(await req.arrayBuffer()) }); return new MfResponse(null, { status: url.pathname.includes('gone') ? 410 : 201 }); }
+    if (url.href === TEAM + '/cdn-cgi/access/get-identity') return MfResponse.json(req.headers.get('cookie').includes('CF_Authorization=ey') ? { oidc_fields: { picture: 'https://lh3.googleusercontent.com/a/fallback=s96-c' } } : {});
+    if (url.hostname === 'lh3.googleusercontent.com') { photos.push(url.href); return new MfResponse(url.pathname.includes('html') ? '<script>' : 'JPEG' + url.pathname, { headers: { 'content-type': url.pathname.includes('html') ? 'text/html' : 'image/jpeg' } }); }
     return new MfResponse('unexpected ' + url, { status: 500 });
   },
 }));
-const token = (email, { key = good.privateKey, aud = AUD, iss = TEAM, exp = '1h' } = {}) => new SignJWT({ email }).setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuer(iss).setAudience(aud).setExpirationTime(exp).sign(key);
+const token = (email, { key = good.privateKey, aud = AUD, iss = TEAM, exp = '1h', custom } = {}) => new SignJWT({ email, ...(custom ? { custom } : {}) }).setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuer(iss).setAudience(aud).setExpirationTime(exp).sign(key);
 const call = async (path, jwt, headers = {}) => mf.dispatchFetch(SITE + path, { headers: { ...(jwt ? { 'cf-access-jwt-assertion': jwt } : {}), ...headers } });
 
-async function phone(email) {
-  const res = await call('/api/ws', await token(email), { upgrade: 'websocket', origin: SITE });
+async function phone(email, opts) {
+  const res = await call('/api/ws', await token(email, opts), { upgrade: 'websocket', origin: SITE });
   assert.equal(res.status, 101);
   const ws = res.webSocket, seen = []; let n = 0;
   ws.addEventListener('message', (ev) => seen.push(JSON.parse(ev.data))); ws.accept();
@@ -142,4 +144,36 @@ test('the nightly reminder goes to the checker once, and gone phones are dropped
   await dad.ask({ op: 'sub', person: 'd', sub: fakePhoneKeys('dad').sub, hello: true });
   for (let i = 0; i < 50 && !pushed.length; i++) await wait(20);
   assert.equal(pushed.length, 1);
+});
+
+test('kids do jobs and turn out the lights, grown-ups change things, and it holds without the app', async () => {
+  const dad = await phone('dad@x.com'), kid = await phone('kid@x.com'), home = dad.all.docs['home/main'], N = `nights/${day}`;
+  const why = async (p, m) => { const n = p.seen.length; assert.equal(await p.ask(m), false); return p.seen.slice(n).find((x) => x.t === 'no').say; };
+  assert.match(await why(kid, { op: 'iam', person: 'd' }), /already signed in/);
+  assert.match(await why(kid, { op: 'put', as: 'd', docs: [['home/main', home]] }), /grown-ups/, 'not picked yet is not a grown-up');
+  assert.ok(await kid.ask({ op: 'iam', person: 'k' }));
+  for (const docs of [[['home/main', home]], [['spots/table', null]], [[N, { away: ['k'] }]], [[N, { checker: 'm', away: [] }]], [[N, { off: true, away: [] }]], [[N, null]]]) assert.match(await why(kid, { op: 'put', as: 'd', docs }), /grown-ups/);
+  for (const m of [{ op: 'off', day, off: true }, { op: 'logins' }, { op: 'disconnect', email: 'dad@x.com' }]) assert.match(await why(kid, { ...m, as: 'd' }), /grown-ups/);
+  assert.match(await why(kid, { op: 'iam', person: 'm' }), /Ask a grown-up/);
+  assert.ok(await kid.put('k', [`${N}/items/hall`, { s: 'pass' }])); assert.ok(await kid.put('k', [N, { away: [], closedAt: 5, by: 'k' }]));
+
+  assert.ok(await kid.ask({ op: 'name', person: 'k', name: '  Captain   Boo ' }));
+  assert.equal((await dad.until((m) => m.t === 'docs' && m.docs[0][1]?.people?.[2].name === 'Captain Boo')).docs[0][1].people[2].id, 'k');
+  assert.match(await why(kid, { op: 'name', person: 'd', name: 'Butler' }), /own name/); assert.match(await why(kid, { op: 'name', person: 'k', name: 'dad' }), /already has/); assert.match(await why(kid, { op: 'name', person: 'k', name: '  ' }), /1 to 20/);
+
+  assert.match(await why(dad, { op: 'put', as: 'k', docs: [['home/main', home]] }), /grown-ups/, 'a grown-up phone lent to the kid');
+  assert.match(await why(dad, { op: 'put', as: 'd', docs: [['home/main', { ...home, people: home.people.map((p) => ({ ...p, kid: true })) }]] }), /grown-up/);
+  assert.match(await why(dad, { op: 'put', as: 'd', docs: [['home/main', { ...home, people: home.people.slice(1) }]] }), /yourself/);
+  assert.ok(await dad.put('d', ['home/main', { ...home, remind: '' }]));
+  assert.ok((await dad.ask({ op: 'logins', as: 'd' })).some((l) => l.email === 'kid@x.com' && l.person === 'k'));
+  assert.ok(await dad.ask({ op: 'disconnect', email: 'kid@x.com', as: 'd' })); assert.equal((await phone('kid@x.com')).all.me, null);
+});
+test('Google pictures are copied in, and only from Google', async () => {
+  const dad = await phone('dad@x.com', { custom: { picture: 'https://lh3.googleusercontent.com/a/dad=s96-c' } });
+  await dad.until((m) => m.faces?.d); assert.ok(photos.includes('https://lh3.googleusercontent.com/a/dad=s192-c'));
+  const res = await call('/api/face/d', await token('mom@x.com')); assert.equal(await res.text(), 'JPEG/a/dad=s192-c'); assert.equal(res.headers.get('content-type'), 'image/jpeg');
+  assert.equal((await call('/api/face/d')).status, 403); assert.equal((await call('/api/face/k', await token('mom@x.com'))).status, 404);
+  const n = photos.length; await phone('dad@x.com', { custom: { picture: 'https://lh3.googleusercontent.com/a/dad=s96-c' } }); await phone('dad@x.com', { custom: { picture: 'https://evil.example/a.jpg' } }); await wait(150); assert.equal(photos.length, n);
+  await phone('dad@x.com', { custom: { picture: 'https://lh3.googleusercontent.com/html' } }); await wait(150); assert.equal(await (await call('/api/face/d', await token('mom@x.com'))).text(), 'JPEG/a/dad=s192-c');
+  const mom = await phone('mom@x.com'); assert.ok(mom.all.faces.m || await mom.until((m) => m.faces?.m), 'looked up when the login does not carry it');
 });

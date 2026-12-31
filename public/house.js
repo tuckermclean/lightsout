@@ -78,6 +78,14 @@ export function view(get, spots, day) {
   };
 }
 
+/** Tidies a name, or throws when it's empty, too long or already someone else's. */
+export function cleanName(name, people, personId) {
+  const n = text(name, 60).replace(/\s+/g, ' ').trim();
+  if (!n || n.length > 20) throw new Error('bad name');
+  if (people.some((p) => p.id !== personId && p.name.toLowerCase() === n.toLowerCase())) throw new Error('name taken');
+  return n;
+}
+
 /* ---------- checking what a phone sends before it is stored ---------- */
 const ID = /^[a-z0-9-]{1,40}$/i, DAY = /^\d{4}-\d{2}-\d{2}$/;
 const text = (v, max) => { if (typeof v !== 'string' || v.length > max) throw new Error('bad text'); return v; };

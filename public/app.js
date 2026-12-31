@@ -32,7 +32,7 @@ const tab = {
 let docs = {}; // what the house has saved
 let sent = []; // taps not confirmed yet: {id, docs:[[path, value]], as, done}
 let screen = 'load', draft = null;
-let linked = null, borrowed = tab.get('lo-as'), email = '', pushKey = ''; // who this login is, and who is using it right now
+let linked = null, borrowed = tab.get('lo-as'), email = '', pushKey = '', faces = {}, logins = [], why = ''; // who this login is, and who is using it right now
 let log = null, range = 7, picked = null; // the scoreboard: its events, how many nights, and the night tapped
 let redo = {}, timer = +ls.get('lo-timer') || 0, hasSub = false;
 
@@ -74,13 +74,15 @@ addEventListener('online', () => { retry = 0; alive(); });
 function receive(m) {
   if (m.t === 'all') {
     up = true; retry = 0; clearTimeout(slowTimer); note('');
-    ({ docs, me: linked, email, push: pushKey } = m);
+    ({ docs, me: linked, email, push: pushKey, faces } = m);
     for (const s of sent) transmit(s);
     if (!docs['home/main'] && screen === 'load') edit();
     else if (screen === 'load') screen = 'home';
     refreshSub();
     refreshLog();
     draw();
+  } else if (m.t === 'faces') {
+    ({ faces } = m); draw();
   } else if (m.t === 'docs') {
     for (const [p, v] of m.docs) { if (v === null) delete docs[p]; else docs[p] = v; }
     // Someone else finished setting up while this form was open.
@@ -88,8 +90,8 @@ function receive(m) {
     clearTimeout(logTimer); logTimer = setTimeout(refreshLog, screen === 'report' ? 300 : 3000);
     draw();
   } else if (m.t === 'ok' || m.t === 'no') {
-    const i = sent.findIndex((s) => s.id === m.id), ok = m.t === 'ok';
-    if (i >= 0) { const [s] = sent.splice(i, 1); if (!ok) toast('That didn’t save. Try it again.'); s.done(ok); draw(); }
+    const i = sent.findIndex((s) => s.id === m.id), ok = m.t === 'ok'; why = m.say || '';
+    if (i >= 0) { const [s] = sent.splice(i, 1); if (!ok) sorry(); s.done(ok); draw(); }
     waiting.get(m.id)?.(ok && (m.data ?? true)); waiting.delete(m.id);
   }
 }
@@ -116,16 +118,20 @@ function allSpots() {
 const today = () => houseDay(Date.now(), get('home/main')?.tz || myTz);
 const now = () => nightView(get, allSpots(), today());
 function me() { const P = get('home/main')?.people || [], ok = (id) => P.some((p) => p.id === id); return ok(borrowed) ? borrowed : ok(linked) ? linked : null; }
+/** Grown-up powers go by the login, and pause while the screen is lent to a kid. */
+function grown() { const P = get('home/main')?.people || [], f = (id) => P.find((p) => p.id === id); return !!f(linked) && !f(linked).kid && !f(me())?.kid; }
+const face = (id) => (faces[id] ? `<img class="face" src="/api/face/${e(id)}?v=${e(faces[id])}" alt="">` : '');
 const color = (v, id) => COL[Math.max(0, v.people.findIndex((p) => p.id === id)) % COL.length];
 const setItem = (id, x) => put([`nights/${today()}/items/${id}`, x]);
 const setNight = (x) => { const d = today(); return put([`nights/${d}`, { ...(get('nights/' + d) || {}), day: d, ...x }]); };
 
 /* ---------- drawing ---------- */
 function html(el, s) { if (el._h === s) return; const f = document.activeElement, id = f && el.contains(f) && f.id; el.innerHTML = s; el._h = s; if (id) $(id)?.focus(); }
+const sorry = () => { toast(why || 'That didn’t save. Try it again.'); why = ''; };
 let tt; function toast(m) { $('toast').textContent = m; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => { $('toast').hidden = true; }, 6000); }
 function note(m, button) { $('note').hidden = !m; html($('note'), m ? e(m) + (button ? `<br><button data-a="reload">${e(button)}</button>` : '') : ''); }
 const listNames = (L) => L.map((s) => e(s.name)).join(', ');
-const btn = (v, p, act, pre, on, c = color(v, p.id), extra = '') => `<button id="${pre}-${e(p.id)}" data-a="${act}" data-v="${e(p.id)}" style="--c:${c}" aria-pressed="${on}">${e(p.name)}${extra}</button>`;
+const btn = (v, p, act, pre, on, c = color(v, p.id), extra = '', before = '') => `<button id="${pre}-${e(p.id)}" data-a="${act}" data-v="${e(p.id)}" style="--c:${c}" aria-pressed="${on}">${before}${e(p.name)}${extra}</button>`;
 
 function draw() {
   const home = screen === 'home' && !!get('home/main');
@@ -135,7 +141,7 @@ function draw() {
   const v = now(), c = v.checker(), mine = me(), day = today();
   const week = log && scores(7), holder = week ? week.couch.map((s) => s.id) : [];
   $('sub').textContent = asDate(day).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }) + ' · ' + c.name + ' is the checker';
-  html($('who'), v.people.map((p) => btn(v, p, 'me', 'me', mine === p.id, undefined, holder.includes(p.id) ? COUCH_TAG : '')).join(''));
+  html($('who'), v.people.map((p) => btn(v, p, 'me', 'me', mine === p.id, undefined, holder.includes(p.id) ? COUCH_TAG : '', face(p.id))).join(''));
   html($('wins'), v.active.map((s) => {
     const t = v.item(s.id), b = !t ? 0 : t.s === 'pass' ? 100 : t.s === 'done' ? 60 : 0, w = t && t.s !== 'pass' && v.person(t.who);
     const say = !t ? 'not looked at yet' : t.s === 'pass' ? 'finished' : t.s === 'done' ? 'done, waiting for the final check' : 'job for ' + (w ? w.name : 'nobody yet');
@@ -146,9 +152,10 @@ function draw() {
   let wk = '';
   for (let i = -3; i < 4; i++) {
     const k = shift(day, i), n = v.night(k), past = i < 0, q = past ? v.person(n.by) : v.checker(k);
-    wk += `<div class="${i ? '' : 'now '}${past ? 'past ' : ''}${n.closedAt ? 'slept' : ''}"><small>${i ? asDate(k).toLocaleDateString(undefined, { weekday: 'short' }) : 'Now'}</small><b style="${q && !n.closedAt ? `--c:${color(v, q.id)}` : ''}">${q ? e([...q.name][0].toUpperCase()) : ''}</b><small>${q ? e(q.name) : past && n.closedAt ? 'Asleep' : '&nbsp;'}</small></div>`;
+    wk += `<div class="${i ? '' : 'now '}${past ? 'past ' : ''}${n.closedAt ? 'slept' : ''}"><small>${i ? asDate(k).toLocaleDateString(undefined, { weekday: 'short' }) : 'Now'}</small><b style="${q && !n.closedAt ? `--c:${color(v, q.id)}` : ''}">${q ? (!n.closedAt && face(q.id)) || e([...q.name][0].toUpperCase()) : ''}</b><small>${q ? e(q.name) : past && n.closedAt ? 'Asleep' : '&nbsp;'}</small></div>`;
   }
   html($('week'), wk);
+  $('tweaks').hidden = !grown();
   html($('tweak'), `<p>Checker tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'ck', 'ck', c.id === p.id)).join('')}</div><p>Not home tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'aw', 'aw', v.isAway(p.id), '#ffe08a')).join('')}</div><div class="pick"><button data-a="off" data-v="${day}" data-w="${v.off ? '' : 1}">${v.off ? 'Night’s back on' : 'Night off for everyone'}</button></div>`);
   html($('score'), `<h2>Scoreboard</h2>${week?.top.length ? `<p>${namesOf(week.top)} ${week.top.length > 1 ? 'are' : 'is'} ahead this week with ${week.top[0].points} points.${week.couch.length ? ` The couch has claimed ${namesOf(week.couch)}.` : ''}</p>` : '<p>Points, the graph and the receipts. It fills in as you finish nights.</p>'}<button class="main" data-a="score">See the scoreboard</button>`);
   html($('phone'), phone(v));
@@ -157,15 +164,15 @@ function draw() {
 const ul = (s) => `<ul class="steps">${steps(s).map((x) => `<li>${e(x)}</li>`).join('')}</ul>`;
 const giveTo = (v, s, skip) => {
   const F = v.fair(s);
-  return `<div class="give">${F.filter((p) => p.id !== skip).map((p) => { const n = v.load(p.id); return `<button id="g-${e(s.id)}-${e(p.id)}" data-a="give" data-v="${e(s.id)}" data-w="${e(p.id)}" style="--c:${color(v, p.id)}"><span>${p.id === me() ? 'Me, ' + e(p.name) : e(p.name)}</span><small>${n === 1 ? '1 job' : n + ' jobs'}${p === F[0] && F.length > 1 ? ', fairest pick' : ''}</small></button>`; }).join('')}</div>${s.adult ? '<p class="k" style="margin-top:8px">Grown-ups only.</p>' : ''}`;
+  return `<div class="give">${F.filter((p) => p.id !== skip).map((p) => { const n = v.load(p.id); return `<button id="g-${e(s.id)}-${e(p.id)}" data-a="give" data-v="${e(s.id)}" data-w="${e(p.id)}" style="--c:${color(v, p.id)}"><span>${face(p.id)}${p.id === me() ? 'Me, ' + e(p.name) : e(p.name)}</span><small>${n === 1 ? '1 job' : n + ' jobs'}${p === F[0] && F.length > 1 ? ', fairest pick' : ''}</small></button>`; }).join('')}</div>${s.adult ? '<p class="k" style="margin-top:8px">Grown-ups only.</p>' : ''}`;
 };
 const tickRow = (s, i, x, act, on, pre) => `<li style="padding:0"><button id="${pre}-${e(s.id)}-${i}" data-a="${act}" data-v="${e(s.id)}" data-w="${i}" aria-pressed="${on}"><i></i><span>${e(x)}</span></button></li>`;
 
 function card(v, c, mine, day) {
   if (!v.active.length) return '<h2>No spots yet</h2><p>Tap “Edit people and spots” below to add some.</p>';
-  if (!mine) return `<p class="k">You’re signed in as ${e(email)}</p><h2>Which one are you?</h2><div class="give">${v.people.map((p) => `<button id="iam-${e(p.id)}" data-a="iam" data-v="${e(p.id)}" style="--c:${color(v, p.id)}">${e(p.name)}</button>`).join('')}</div>`;
+  if (!mine) return `<p class="k">You’re signed in as ${e(email)}</p><h2>Which one are you?</h2><div class="give">${v.people.map((p) => `<button id="iam-${e(p.id)}" data-a="iam" data-v="${e(p.id)}" style="--c:${color(v, p.id)}"><span>${face(p.id)}${e(p.name)}</span></button>`).join('')}</div>`;
   if (v.closed) return `<p class="k">All done</p><h2>The house is asleep</h2><p>You’ll wake up to a clean one. Tomorrow’s checker is <b>${e(v.checker(shift(day, 1)).name)}</b>.</p><div class="row"><button class="main" data-a="score">See the scoreboard</button><button data-a="reopen">Turn the lights back on</button></div>`;
-  if (v.off) return `<p class="k">No jobs tonight</p><h2>Night off</h2><p>It doesn’t count for or against anyone.</p><div class="row"><button data-a="off" data-v="${day}">Night’s back on</button></div>`;
+  if (v.off) return `<p class="k">No jobs tonight</p><h2>Night off</h2><p>It doesn’t count for or against anyone.</p>${grown() ? `<div class="row"><button data-a="off" data-v="${day}">Night’s back on</button></div>` : ''}`;
   const boss = mine === c.id, own = v.open.filter((s) => v.item(s.id).who === mine), others = v.open.filter((s) => v.item(s.id).who !== mine);
   if (boss && v.toLook.length) {
     const s = v.toLook[0], t = v.item(s.id);
@@ -218,7 +225,7 @@ function drawReport() {
   const R = scores(range), most = Math.max(1, ...R.board.map((s) => s.points)), since = shift(h.anchor, 1);
   const trophies = `<div class="trophies"><div class="troph"><h3>${R.top.length ? `${namesOf(R.top)} ${R.top.length > 1 ? 'are tied on top' : 'is on top'}` : 'Nobody’s on the board yet'}</h3><p>${R.top.length ? `${R.top[0].points} points. Top spot picks the music tomorrow.` : 'Finish a job to get the first points.'}</p></div>
   <div class="troph couch">${COUCH}<h3>${R.couch.length ? `The couch has claimed ${namesOf(R.couch)}` : R.warm ? 'The couch is empty' : 'The couch is waiting'}</h3>${R.couch.length ? R.couch.map((s) => `<p>${R.couch.length > 1 ? `<b>${e(s.name)}:</b> ` : ''}${e(roast(s, today()))}</p>`).join('') + '<p class="k">Finish what you’re given and it lets go.</p>' : `<p>${R.warm ? 'Nobody left anything undone. Suspicious.' : 'It needs to see someone get three chances before it picks a favorite.'}</p>`}</div></div>`;
-  const board = `<h3>Standings</h3><ol class="board">${R.board.map((s) => `<li><span class="rk">${s.rank}</span><div><div class="bl"><b>${e(s.name)}</b><b>${s.points}</b></div><div class="bar"><i style="width:${(s.points / most) * 100}%;background:${color(v, s.id)}"></i></div><p>${s.given ? `Finished ${s.finished} of ${count(s.given, 'job')}, ${s.first} first try` : 'No jobs yet'}${s.turns ? `. Closed ${s.kept} of ${count(s.turns, 'checker night')}` : ''}.</p></div></li>`).join('')}</ol><p class="hint">${POINTS.job} points for a finished job, ${POINTS.first} more if it passes first try, ${POINTS.night} for the checker when the lights go out. The couch goes by the share of jobs and checker nights left undone, so being handed fewer jobs can’t land you on it.</p>`;
+  const board = `<h3>Standings</h3><ol class="board">${R.board.map((s) => `<li><span class="rk">${s.rank}</span><div><div class="bl"><b>${face(s.id)}${e(s.name)}</b><b>${s.points}</b></div><div class="bar"><i style="width:${(s.points / most) * 100}%;background:${color(v, s.id)}"></i></div><p>${s.given ? `Finished ${s.finished} of ${count(s.given, 'job')}, ${s.first} first try` : 'No jobs yet'}${s.turns ? `. Closed ${s.kept} of ${count(s.turns, 'checker night')}` : ''}.</p></div></li>`).join('')}</ol><p class="hint">${POINTS.job} points for a finished job, ${POINTS.first} more if it passes first try, ${POINTS.night} for the checker when the lights go out. The couch goes by the share of jobs and checker nights left undone, so being handed fewer jobs can’t land you on it.</p>`;
   const C = columns(R), up1 = Math.max(1, ...C.flatMap((c) => Object.values(c.per).map((x) => x.finished))), dn = Math.max(...C.flatMap((c) => Object.values(c.per).map((x) => x.missed)), 0);
   const sel = C.find((c) => c.from <= picked && picked <= c.to) || C.at(-1), si = C.indexOf(sel);
   const U = 52, D = dn ? Math.max(14, Math.round((U * dn) / up1)) : 0, dk = Math.min(D, 40);
@@ -240,7 +247,7 @@ function receipt(n, h) {
     if (text) rows.push(`<li><time>${clock(ts)}</time><span>${text}${at}</span></li>`);
   }
   const over = n.day < today();
-  return `<div class="rcpt"><div class="rephead"><h4>${e(nice(n.day, { weekday: 'long', month: 'long', day: 'numeric' }))}</h4><span>${n.off ? 'Night off' : n.closed ? 'House asleep' : over ? 'Lights left on' : 'Still going'}</span></div><p>${n.turn ? `Checker: ${who(n.turn)}` : 'No checker recorded'}</p>${rows.length ? `<ol>${rows.join('')}</ol>` : '<p>Nobody tapped anything.</p>'}<button data-a="off" data-v="${n.day}" data-w="${n.off ? '' : 1}">${n.off ? 'Count this night' : 'Don’t count this night'}</button></div>`;
+  return `<div class="rcpt"><div class="rephead"><h4>${e(nice(n.day, { weekday: 'long', month: 'long', day: 'numeric' }))}</h4><span>${n.off ? 'Night off' : n.closed ? 'House asleep' : over ? 'Lights left on' : 'Still going'}</span></div><p>${n.turn ? `Checker: ${who(n.turn)}` : 'No checker recorded'}</p>${rows.length ? `<ol>${rows.join('')}</ol>` : '<p>Nobody tapped anything.</p>'}${grown() ? `<button data-a="off" data-v="${n.day}" data-w="${n.off ? '' : 1}">${n.off ? 'Count this night' : 'Don’t count this night'}</button>` : ''}</div>`;
 }
 function pickAt(i) { const C = columns(scores(range)); picked = C[Math.max(0, Math.min(C.length - 1, i))].to; draw(); }
 document.addEventListener('click', (ev) => { // anywhere in a column counts, so thin ones are still easy to hit
@@ -257,13 +264,14 @@ const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Noti
 const isApple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
 function phone(v) {
-  const who = v.person(linked);
+  const who = v.person(linked), now = v.person(me());
   const push = !canPush
     ? (isApple && !installed ? '<p>On an iPhone, add this to your Home Screen first: tap Share, then “Add to Home Screen”. Open it from there and turn reminders on.</p>' : '<p>This browser can’t show notifications.</p>')
     : hasSub ? '<p>This phone hears about your checker nights and your jobs.</p><button data-a="unsub">Turn reminders off</button>'
       : Notification.permission === 'denied' ? '<p>Notifications are blocked for this app in the phone’s settings.</p>'
         : `<p>Hear about it when you’re the checker or have a job.</p><button class="main" data-a="sub" ${linked ? '' : 'disabled'}>Turn on reminders</button>`;
-  return `<h2>This phone</h2>${push}<div class="sect"><p class="hint">Signed in as ${e(email)}${who ? `, who is ${e(who.name)}` : ''}. Tap a name at the top to lend this screen to someone.</p>${who ? '<button data-a="notme">That’s not me</button>' : ''}</div>`;
+  const you = now ? `<div class="youis">${face(now.id)}<b>${e(now.name)}</b><button data-a="rename">Change name</button></div>` : '';
+  return `<h2>You and this phone</h2>${you}${push}<div class="sect"><p class="hint">Signed in as ${e(email)}${who ? `, who is ${e(who.name)}` : ''}. Tap a name at the top to lend this screen to someone.</p>${who && !who.kid && me() === linked ? '<button data-a="notme">That’s not me</button>' : ''}</div>`;
 }
 const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 async function currentSub() { const r = await navigator.serviceWorker.getRegistration(); return r?.pushManager.getSubscription(); }
@@ -278,13 +286,14 @@ function edit() {
   const h = get('home/main');
   draft = h ? { people: h.people.map((p) => ({ ...p })), remind: h.remind, spots: allSpots().sort((a, b) => (a.order || 0) - (b.order || 0)) }
     : { first: true, remind: '19:30', people: [{ id: 'p1', name: '' }, { id: 'p2', name: '' }, { id: 'p3', name: '', kid: true }], spots: START.map(([id, name, done, adult, on], order) => ({ id, name, done, adult: !!adult, on: !!on, order })) };
-  screen = 'edit'; draw(); form();
+  screen = 'edit'; logins = []; draw(); form();
+  if (h) ask({ op: 'logins', as: me() }).then((L) => { if (Array.isArray(L) && screen === 'edit') { logins = L; form(); } });
 }
 function form() {
   const first = draft.first;
   $('form').innerHTML = `<h2>${first ? 'Set up your house' : 'People and spots'}</h2>${first ? '<p style="margin-top:8px">You only do this once, and you can change any of it later.</p>' : ''}
   <h3>Who’s in?</h3><p>The checker goes down this list, one person a night.</p>
-  ${draft.people.map((p, i) => `<div class="per"><input id="pn${i}" data-f="people.${i}.name" value="${e(p.name)}" placeholder="Name" aria-label="Person ${i + 1} name" maxlength="20" autocomplete="off"><label class="c"><input type="checkbox" id="pk${i}" data-f="people.${i}.kid" ${p.kid ? 'checked' : ''}>Kid</label><button type="button" class="x" data-a="rmp" data-v="${i}" aria-label="Remove ${e(p.name) || 'person ' + (i + 1)}">Remove</button></div>`).join('')}
+  ${draft.people.map((p, i) => `<div class="per"><input id="pn${i}" data-f="people.${i}.name" value="${e(p.name)}" placeholder="Name" aria-label="Person ${i + 1} name" maxlength="20" autocomplete="off"><label class="c"><input type="checkbox" id="pk${i}" data-f="people.${i}.kid" ${p.kid ? 'checked' : ''}>Kid</label><button type="button" class="x" data-a="rmp" data-v="${i}" aria-label="Remove ${e(p.name) || 'person ' + (i + 1)}">Remove</button>${logins.filter((l) => l.person === p.id).map((l) => `<p class="lg"><span>${e(l.email)}</span>${l.email === email ? '<span>you</span>' : `<button type="button" data-a="cut" data-v="${e(l.email)}">Disconnect</button>`}</p>`).join('')}</div>`).join('')}
   ${draft.people.length < 8 ? '<div class="end" style="margin-top:10px"><button type="button" data-a="addp">Add a person</button></div>' : ''}
   <h3>When to remind the checker</h3><p><label for="rem">Every night at this time. Clear it for no nightly reminder.</label></p>
   <input type="time" id="rem" style="margin-top:8px" value="${e(draft.remind)}">
@@ -303,6 +312,7 @@ $('form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const people = draft.people.map((p) => ({ id: p.id, name: p.name.trim(), kid: !!p.kid })).filter((p) => p.name);
   if (!people.length) { toast('Add at least one name first.'); $('pn0')?.focus(); return; }
+  if (!people.some((p) => !p.kid)) { toast('Someone has to be the grown-up.'); return; }
   if (!up) { toast('No connection right now. Try again in a moment.'); return; }
   const spots = draft.spots.filter((s) => s.name.trim()).map((s, i) => ({ id: s.id, name: s.name.trim(), done: s.done.trim() || 'Looks tidy', adult: !!s.adult, on: s.on !== false, order: i }));
   const h = get('home/main'), old = allSpots();
@@ -322,7 +332,14 @@ const item = (id) => get(`nights/${today()}/items/${id}`);
 const act = {
   reload() { location.reload(); },
   me(v) { if (!linked) return act.iam(v); borrowed = v === linked ? null : v; tab.set('lo-as', borrowed); draw(); },
-  async iam(v) { if (await ask({ op: 'iam', person: v })) { linked = v; borrowed = null; tab.set('lo-as', null); draw(); refreshSub(); } else toast('That didn’t save. Try it again.'); },
+  async iam(v) { if (await ask({ op: 'iam', person: v })) { linked = v; borrowed = null; tab.set('lo-as', null); draw(); refreshSub(); } else sorry(); },
+  rename() {
+    const p = now().person(me());
+    $('dlg').innerHTML = `<form id="nf"><h2 id="dlgt"><label for="nn">What should we call you?</label></h2><input id="nn" value="${e(p.name)}" maxlength="20" autocomplete="off"><p id="ne" class="back" role="alert" hidden></p><div class="row"><button class="main">Save</button><button type="button" data-a="shut">Cancel</button></div></form>`;
+    $('dlg').showModal(); $('nn').select();
+    $('nf').addEventListener('submit', async (ev) => { ev.preventDefault(); if (await ask({ op: 'name', person: p.id, name: $('nn').value })) { $('dlg').close(); return; } $('ne').hidden = false; $('ne').textContent = why || 'That didn’t save. Try it again.'; why = ''; });
+  },
+  async cut(v) { if (!await ask({ op: 'disconnect', email: v, as: me() })) { sorry(); return; } logins = logins.filter((l) => l.email !== v); form(); },
   notme() { linked = null; borrowed = null; tab.set('lo-as', null); draw(); scrollTo(0, 0); },
   fine(v) { setItem(v, { s: 'pass' }); },
   give(v, w) { $('dlg').close(); setItem(v, { s: 'todo', who: w, k: [] }); },
@@ -339,8 +356,8 @@ const act = {
   score() { screen = 'report'; picked = null; draw(); refreshLog(); scrollTo(0, 0); },
   home() { screen = 'home'; draw(); scrollTo(0, 0); },
   range(v) { range = +v; picked = null; draw(); },
-  async off(v, w) { if (!await ask({ op: 'off', day: v, off: !!w, as: me() })) toast('That didn’t save. Try it again.'); },
-  edit() { edit(); scrollTo(0, 0); },
+  async off(v, w) { if (!await ask({ op: 'off', day: v, off: !!w, as: me() })) sorry(); },
+  edit() { if (!grown()) return; edit(); scrollTo(0, 0); },
   cancel() { draft = null; screen = 'home'; draw(); scrollTo(0, 0); },
   addp() { draft.people.push({ id: newId('p'), name: '' }); form(); $('pn' + (draft.people.length - 1)).focus(); },
   rmp(v) { draft.people.splice(+v, 1); form(); },

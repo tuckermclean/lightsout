@@ -31,7 +31,7 @@ You need your Cloudflare team name first: **Zero Trust > Settings > Team name an
    - Authorized JavaScript origin: `https://<team-name>.cloudflareaccess.com`
    - Authorized redirect URI: `https://<team-name>.cloudflareaccess.com/cdn-cgi/access/callback`
 4. While the Google app is in **Testing**, only people listed as test users can sign in. Add everyone in the family under **Audience > Test users**.
-5. In Cloudflare, go to **Zero Trust > Integrations > Identity providers > Add new identity provider > Google**. Paste the client ID and secret, save, and press **Test**.
+5. In Cloudflare, go to **Zero Trust > Integrations > Identity providers > Add new identity provider > Google**. Paste the client ID and secret. Under **Optional configurations**, add `picture` to **OIDC Claims** so the app can show everyone's Google photo. Save, then press **Test**: `picture` should show up in the result.
 
 ### 3. Put the login in front of the app
 
@@ -69,6 +69,15 @@ On a shared tablet, sign in once and tap a name at the top to switch who's using
 - **Nightly, at the time you set:** the checker. If the checker has no phone signed up, everyone hears whose night it is.
 - **When the look-round is finished:** each person with jobs, in one message.
 - **When a job comes back**, and to the checker **when everything is ready for the final check**.
+
+## Who can change what
+
+- **Everyone:** do jobs, be the checker, turn out the lights, change their own name.
+- **Grown-ups only:** edit people and spots, change tonight's checker or who's home, call a night off, and disconnect a login.
+- It goes by the Google login, and the server enforces it. While a grown-up's phone is lent to a kid (their name is picked at the top), those buttons go away.
+- The first time someone signs in they pick who they are. A name that's taken can't be picked, and a kid can't switch by themselves. If someone picked wrong, a grown-up can disconnect that login under **Edit people and spots**.
+
+**Photos** are copied from Google when someone signs in, and kept in your Cloudflare account. If they don't appear after you add the `picture` claim, open `/cdn-cgi/access/logout` on the app's address and sign in again.
 
 ## The scoreboard
 
