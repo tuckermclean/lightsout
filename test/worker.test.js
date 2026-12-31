@@ -39,7 +39,7 @@ async function phone(email) {
   const ws = res.webSocket, seen = []; let n = 0;
   ws.addEventListener('message', (ev) => seen.push(JSON.parse(ev.data))); ws.accept();
   const until = async (f) => { for (let i = 0; i < 100; i++) { const m = seen.find(f); if (m) return m; await wait(20); } throw new Error('nothing came: ' + JSON.stringify(seen)); };
-  const ask = async (m) => { const id = ++n; ws.send(JSON.stringify({ ...m, id })); return (await until((x) => x.id === id)).t === 'ok'; };
+  const ask = async (m) => { const id = ++n; ws.send(JSON.stringify({ ...m, id })); const r = await until((x) => x.id === id); return r.t === 'ok' && (r.data ?? true); };
   return { ws, seen, until, ask, put: (as, ...docs) => ask({ op: 'put', as, docs }), all: await until((m) => m.t === 'all') };
 }
 function fakePhoneKeys(name) {
@@ -116,6 +116,18 @@ test('a whole night on two phones, with notifications', async () => {
   assert.equal(await mom.put('m', ['spots/ok', spot('Fine', 3)], ['home/main', null]), false);
   const again = await phone('mom@x.com');
   assert.equal(again.all.me, 'm'); assert.equal(again.all.docs['spots/ok'], undefined, 'a refused batch saves nothing'); assert.equal(again.all.docs[it('sink')].s, 'back');
+
+  // The log behind the scoreboard: what happened, in order, and whose phone it came from.
+  await dad.put('k', [it('sink'), { s: 'back', who: 'm', k: [0, 1] }]); // a ticked step is not an event
+  await mom.put('k', [it('sink'), { s: 'done', who: 'm', k: [0, 1] }]);
+  const log = await dad.ask({ op: 'report' });
+  assert.deepEqual(log.map((e) => e.slice(2, 5).join(' ')), ['turn d ', 'give m table', 'give m sink', 'fine  hall', 'done m table', 'done m sink', 'back m sink', 'done m sink']);
+  assert.deepEqual(log.at(-1).slice(5), ['Sink', 'k', 'm']);
+  assert.ok(await dad.ask({ op: 'off', day, off: true, as: 'd' }));
+  await mom.until((m) => m.t === 'docs' && m.docs[0][1]?.off);
+  assert.equal((await dad.ask({ op: 'report' })).at(-1)[2], 'off');
+  assert.equal(await dad.ask({ op: 'off', day: '2099-01-01', off: true }), false);
+  assert.ok(await dad.ask({ op: 'off', day, off: false, as: 'd' }));
 });
 test('the nightly reminder goes to the checker once, and gone phones are dropped', async () => {
   const dad = await phone('dad@x.com'), gone = fakePhoneKeys('gone'); pushed.length = 0;

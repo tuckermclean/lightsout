@@ -4,7 +4,7 @@
 // Everything is a small document at a path:
 //   home/main               {people:[{id,name,kid}], anchor, tz, remind}
 //   spots/<id>              {name, done, adult, on, order}
-//   nights/<day>            {day, checker, away, closedAt, by}
+//   nights/<day>            {day, checker, away, closedAt, by, off}
 //   nights/<day>/items/<id> {s:'todo'|'done'|'back'|'pass', who, k:[ticked steps]}
 // `get(path)` returns a document or undefined. `spots()` returns [{id, ...}].
 
@@ -70,6 +70,7 @@ export function view(get, spots, day) {
   return {
     home, people, person, night, isAway, item, active, checker, load, fair,
     closed: !!night().closedAt,
+    off: !!night().off,
     toLook: active.filter((s) => !item(s.id) || isLost(item(s.id))),
     open: active.filter((s) => isOpen(item(s.id)) && !isLost(item(s.id))),
     ready: active.filter((s) => item(s.id)?.s === 'done'),
@@ -106,6 +107,7 @@ export function clean(path, v) {
   if (kind === 'night') {
     const n = { day: s[1], away: list(v.away || [], 8).map(id) };
     if (v.checker) n.checker = id(v.checker);
+    if (v.off) n.off = true;
     if (v.closedAt) { n.closedAt = Number(v.closedAt) || 0; if (v.by) n.by = id(v.by); }
     return n;
   }

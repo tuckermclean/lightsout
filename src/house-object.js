@@ -4,7 +4,16 @@ import { DurableObject } from 'cloudflare:workers';
 import { view, clean, houseDay, nextAt, shift, isOpen } from '../public/house.js';
 import { cleanSub, newVapidKeys, send } from './push.js';
 
-const KEEP_NIGHTS = 60;
+const KEEP_NIGHTS = 60, KEEP_LOG = 400, REPORT_NIGHTS = 92;
+
+/** What a saved change means for the log: [kind, who], or null when it means nothing. */
+function meaning(was, now) {
+  if (!now) return was ? ['undo', was.who] : null;
+  if (now.s === 'pass') return was?.s === 'pass' ? null : now.who ? ['pass', now.who] : ['fine', null];
+  if (now.s === 'done') return was?.s === 'done' && was.who === now.who ? null : ['done', now.who];
+  if (now.s === 'back') return was?.s === 'back' ? null : ['back', now.who];
+  return isOpen(was) && was.who === now.who ? null : ['give', now.who]; // ticking a step is not news
+}
 
 export class House extends DurableObject {
   constructor(ctx, env) {
@@ -14,6 +23,8 @@ export class House extends DurableObject {
       CREATE TABLE IF NOT EXISTS docs (path TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS logins (email TEXT PRIMARY KEY, person TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS subs (endpoint TEXT PRIMARY KEY, body TEXT NOT NULL, person TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, who TEXT, spot TEXT, name TEXT, by_ TEXT, phone TEXT);
+      CREATE INDEX IF NOT EXISTS events_day ON events (day);
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
@@ -30,6 +41,33 @@ export class House extends DurableObject {
     let v = this.meta('vapid');
     if (!v) { v = JSON.stringify(await newVapidKeys()); const other = this.meta('vapid'); if (other) v = other; else this.meta('vapid', v); }
     return JSON.parse(v);
+  }
+
+  /* ---------- the log behind the scoreboard ---------- */
+  log(day, kind, { who = null, spot = null, name = null, by = null, phone = null } = {}) {
+    this.sql.exec('INSERT INTO events (ts, day, kind, who, spot, name, by_, phone) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', Date.now(), day, kind, who, spot, name, by, phone);
+  }
+  logChange(path, was, now, by, phone) {
+    const [top, day, , spot] = path.split('/');
+    if (top !== 'nights') return;
+    if (spot) {
+      const m = meaning(was, now);
+      if (m) this.log(day, m[0], { who: m[1], spot, name: this.get('spots/' + spot)?.name || spot, by, phone });
+      return;
+    }
+    if (!!was?.closedAt !== !!now?.closedAt) this.log(day, now?.closedAt ? 'close' : 'reopen', { by, phone });
+    if (!!was?.off !== !!now?.off) this.log(day, now?.off ? 'off' : 'on', { by, phone });
+  }
+  /** Notes whose turn tonight is, and again if it changes hands. */
+  logTurn() {
+    const h = this.get('home/main'); if (!h) return;
+    const day = houseDay(Date.now(), h.tz), boss = this.now().checker().id;
+    const last = this.sql.exec("SELECT who FROM events WHERE day = ? AND kind = 'turn' ORDER BY n DESC LIMIT 1", day).toArray()[0]?.who;
+    if (boss !== last) this.log(day, 'turn', { who: boss });
+  }
+  events() {
+    const h = this.get('home/main'); if (!h) return [];
+    return this.sql.exec('SELECT ts, day, kind, who, spot, name, by_, phone FROM events WHERE day > ? ORDER BY n', shift(houseDay(Date.now(), h.tz), -REPORT_NIGHTS)).toArray().map((r) => Object.values(r));
   }
 
   /* ---------- phones ---------- */
@@ -66,8 +104,8 @@ export class House extends DurableObject {
     try {
       if (typeof raw !== 'string' || raw.length > 100_000) throw new Error('too big');
       m = JSON.parse(raw);
-      await this.handle(ws, m);
-      ws.send(JSON.stringify({ t: 'ok', id: m.id }));
+      const data = await this.handle(ws, m);
+      ws.send(JSON.stringify({ t: 'ok', id: m.id, data }));
     } catch (err) {
       console.warn('refused', m?.op, err.message);
       try { ws.send(JSON.stringify({ t: 'no', id: m?.id })); } catch { /* closed */ }
@@ -77,22 +115,36 @@ export class House extends DurableObject {
   webSocketError() {}
 
   async handle(ws, m) {
-    const { email } = ws.deserializeAttachment();
+    const { email } = ws.deserializeAttachment(), phone = this.personFor(email);
     if (m.op === 'put') {
       if (!Array.isArray(m.docs) || !m.docs.length || m.docs.length > 60) throw new Error('bad batch');
       const docs = m.docs.map(([p, v]) => [p, clean(p, v)]);
       const before = this.now();
       const was = new Map(docs.map(([p]) => [p, this.get(p)]));
+      const by = before?.person(m.as) ? m.as : phone;
       this.ctx.storage.transactionSync(() => {
         for (const [p, v] of docs) {
           if (v === null) this.sql.exec('DELETE FROM docs WHERE path = ?', p);
           else this.sql.exec('INSERT OR REPLACE INTO docs VALUES (?, ?)', p, JSON.stringify(v));
         }
         if (this.sql.exec("SELECT COUNT(*) AS n FROM docs WHERE path LIKE 'spots/%'").one().n > 40) throw new Error('too many spots');
+        for (const [p, v] of docs) this.logChange(p, was.get(p), v, by, phone);
+        this.logTurn();
       });
       this.tellAll({ t: 'docs', docs });
       if (docs.some(([p]) => p === 'home/main')) await this.schedule();
       this.ctx.waitUntil(this.notify(before, docs, was, m.as));
+    } else if (m.op === 'report') {
+      return this.events();
+    } else if (m.op === 'off') { // works for past nights too, which phones may no longer hold
+      const h = this.get('home/main'), path = 'nights/' + m.day;
+      const was = this.get(path), v = clean(path, { ...was, day: m.day, off: !!m.off }), today = houseDay(Date.now(), h.tz);
+      if (m.day > today || m.day <= shift(today, -REPORT_NIGHTS)) throw new Error('bad night');
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('INSERT OR REPLACE INTO docs VALUES (?, ?)', path, JSON.stringify(v));
+        this.logChange(path, was, v, h.people.some((p) => p.id === m.as) ? m.as : phone, phone);
+      });
+      this.tellAll({ t: 'docs', docs: [[path, v]] });
     } else if (m.op === 'iam') {
       if (!this.get('home/main')?.people.some((p) => p.id === m.person)) throw new Error('nobody by that id');
       this.sql.exec('INSERT OR REPLACE INTO logins VALUES (?, ?)', email, m.person);
@@ -125,7 +177,7 @@ export class House extends DurableObject {
   // People hear about jobs once the look-round is finished, in one message, not one per tap.
   async notify(before, docs, was, as) {
     const after = this.now();
-    if (!before || !after || before.closed || after.closed) return;
+    if (!before || !after || before.closed || after.closed || after.off) return;
     const prefix = `nights/${houseDay(Date.now(), after.home.tz)}/items/`;
     const changed = docs.filter(([p]) => p.startsWith(prefix)).map(([p, v]) => ({ spot: after.active.find((s) => p === prefix + s.id), now: v, was: was.get(p) })).filter((c) => c.spot);
     if (!changed.length || after.toLook.length) return;
@@ -151,7 +203,9 @@ export class House extends DurableObject {
     const day = houseDay(Date.now(), h.tz), v = this.now();
     const old = shift(day, -KEEP_NIGHTS);
     this.sql.exec("DELETE FROM docs WHERE path LIKE 'nights/%' AND path < ?", 'nights/' + old);
-    if (!h.remind || v.closed || !v.active.length || this.meta('reminded') === day) return;
+    this.sql.exec('DELETE FROM events WHERE day < ?', shift(day, -KEEP_LOG));
+    this.logTurn();
+    if (!h.remind || v.closed || v.off || !v.active.length || this.meta('reminded') === day) return;
     this.meta('reminded', day); // an alarm can run twice
     const boss = v.checker();
     const n = await this.push(boss.id, { title: 'You’re the checker tonight', body: 'Have a look round and hand out the jobs.' });

@@ -1,4 +1,5 @@
 import { view as nightView, houseDay, shift, asDate, steps, isOpen } from './house.js';
+import { report, roast, POINTS } from './report.js';
 
 const $ = (i) => document.getElementById(i);
 const e = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
@@ -32,6 +33,7 @@ let docs = {}; // what the house has saved
 let sent = []; // taps not confirmed yet: {id, docs:[[path, value]], as, done}
 let screen = 'load', draft = null;
 let linked = null, borrowed = tab.get('lo-as'), email = '', pushKey = ''; // who this login is, and who is using it right now
+let log = null, range = 7, picked = null; // the scoreboard: its events, how many nights, and the night tapped
 let redo = {}, timer = +ls.get('lo-timer') || 0, hasSub = false;
 
 /* ---------- connection ---------- */
@@ -77,16 +79,18 @@ function receive(m) {
     if (!docs['home/main'] && screen === 'load') edit();
     else if (screen === 'load') screen = 'home';
     refreshSub();
+    refreshLog();
     draw();
   } else if (m.t === 'docs') {
     for (const [p, v] of m.docs) { if (v === null) delete docs[p]; else docs[p] = v; }
     // Someone else finished setting up while this form was open.
     if (screen === 'edit' && draft?.first && docs['home/main'] && !sent.length) { draft = null; screen = 'home'; }
+    clearTimeout(logTimer); logTimer = setTimeout(refreshLog, screen === 'report' ? 300 : 3000);
     draw();
   } else if (m.t === 'ok' || m.t === 'no') {
     const i = sent.findIndex((s) => s.id === m.id), ok = m.t === 'ok';
     if (i >= 0) { const [s] = sent.splice(i, 1); if (!ok) toast('That didn’t save. Try it again.'); s.done(ok); draw(); }
-    waiting.get(m.id)?.(ok); waiting.delete(m.id);
+    waiting.get(m.id)?.(ok && (m.data ?? true)); waiting.delete(m.id);
   }
 }
 const transmit = (s) => ws.send(JSON.stringify({ op: 'put', id: s.id, as: s.as, docs: s.docs }));
@@ -98,6 +102,9 @@ function ask(m) {
   if (!up) return Promise.resolve(false);
   return new Promise((done) => { const id = nextId++; waiting.set(id, done); ws.send(JSON.stringify({ ...m, id })); });
 }
+
+let logTimer;
+async function refreshLog() { const x = await ask({ op: 'report' }); if (Array.isArray(x)) { log = x; draw(); } }
 
 /* ---------- facts ---------- */
 const get = (p) => { for (let i = sent.length - 1; i >= 0; i--) for (const [q, v] of sent[i].docs) if (q === p) return v ?? undefined; return docs[p]; };
@@ -118,15 +125,17 @@ function html(el, s) { if (el._h === s) return; const f = document.activeElement
 let tt; function toast(m) { $('toast').textContent = m; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => { $('toast').hidden = true; }, 6000); }
 function note(m, button) { $('note').hidden = !m; html($('note'), m ? e(m) + (button ? `<br><button data-a="reload">${e(button)}</button>` : '') : ''); }
 const listNames = (L) => L.map((s) => e(s.name)).join(', ');
-const btn = (v, p, act, pre, on, c = color(v, p.id)) => `<button id="${pre}-${e(p.id)}" data-a="${act}" data-v="${e(p.id)}" style="--c:${c}" aria-pressed="${on}">${e(p.name)}</button>`;
+const btn = (v, p, act, pre, on, c = color(v, p.id), extra = '') => `<button id="${pre}-${e(p.id)}" data-a="${act}" data-v="${e(p.id)}" style="--c:${c}" aria-pressed="${on}">${e(p.name)}${extra}</button>`;
 
 function draw() {
   const home = screen === 'home' && !!get('home/main');
+  $('report').hidden = screen !== 'report';
   $('setup').hidden = screen !== 'edit'; $('tonight').hidden = $('low').hidden = !home;
-  if (!home) { html($('who'), ''); if (screen === 'edit') $('sub').textContent = draft?.first ? 'A nightly house check that takes turns' : 'Changing the setup'; return; }
+  if (!home) { html($('who'), ''); if (screen === 'report') drawReport(); if (screen === 'edit') $('sub').textContent = draft?.first ? 'A nightly house check that takes turns' : 'Changing the setup'; return; }
   const v = now(), c = v.checker(), mine = me(), day = today();
+  const week = log && scores(7), holder = week ? week.couch.map((s) => s.id) : [];
   $('sub').textContent = asDate(day).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }) + ' · ' + c.name + ' is the checker';
-  html($('who'), v.people.map((p) => btn(v, p, 'me', 'me', mine === p.id)).join(''));
+  html($('who'), v.people.map((p) => btn(v, p, 'me', 'me', mine === p.id, undefined, holder.includes(p.id) ? COUCH_TAG : '')).join(''));
   html($('wins'), v.active.map((s) => {
     const t = v.item(s.id), b = !t ? 0 : t.s === 'pass' ? 100 : t.s === 'done' ? 60 : 0, w = t && t.s !== 'pass' && v.person(t.who);
     const say = !t ? 'not looked at yet' : t.s === 'pass' ? 'finished' : t.s === 'done' ? 'done, waiting for the final check' : 'job for ' + (w ? w.name : 'nobody yet');
@@ -140,7 +149,8 @@ function draw() {
     wk += `<div class="${i ? '' : 'now '}${past ? 'past ' : ''}${n.closedAt ? 'slept' : ''}"><small>${i ? asDate(k).toLocaleDateString(undefined, { weekday: 'short' }) : 'Now'}</small><b style="${q && !n.closedAt ? `--c:${color(v, q.id)}` : ''}">${q ? e([...q.name][0].toUpperCase()) : ''}</b><small>${q ? e(q.name) : past && n.closedAt ? 'Asleep' : '&nbsp;'}</small></div>`;
   }
   html($('week'), wk);
-  html($('tweak'), `<p>Checker tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'ck', 'ck', c.id === p.id)).join('')}</div><p>Not home tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'aw', 'aw', v.isAway(p.id), '#ffe08a')).join('')}</div>`);
+  html($('tweak'), `<p>Checker tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'ck', 'ck', c.id === p.id)).join('')}</div><p>Not home tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'aw', 'aw', v.isAway(p.id), '#ffe08a')).join('')}</div><div class="pick"><button data-a="off" data-v="${day}" data-w="${v.off ? '' : 1}">${v.off ? 'Night’s back on' : 'Night off for everyone'}</button></div>`);
+  html($('score'), `<h2>Scoreboard</h2>${week?.top.length ? `<p>${namesOf(week.top)} ${week.top.length > 1 ? 'are' : 'is'} ahead this week with ${week.top[0].points} points.${week.couch.length ? ` The couch has claimed ${namesOf(week.couch)}.` : ''}</p>` : '<p>Points, the graph and the receipts. It fills in as you finish nights.</p>'}<button class="main" data-a="score">See the scoreboard</button>`);
   html($('phone'), phone(v));
   tick();
 }
@@ -154,7 +164,8 @@ const tickRow = (s, i, x, act, on, pre) => `<li style="padding:0"><button id="${
 function card(v, c, mine, day) {
   if (!v.active.length) return '<h2>No spots yet</h2><p>Tap “Edit people and spots” below to add some.</p>';
   if (!mine) return `<p class="k">You’re signed in as ${e(email)}</p><h2>Which one are you?</h2><div class="give">${v.people.map((p) => `<button id="iam-${e(p.id)}" data-a="iam" data-v="${e(p.id)}" style="--c:${color(v, p.id)}">${e(p.name)}</button>`).join('')}</div>`;
-  if (v.closed) return `<p class="k">All done</p><h2>The house is asleep</h2><p>You’ll wake up to a clean one. Tomorrow’s checker is <b>${e(v.checker(shift(day, 1)).name)}</b>.</p><div class="row"><button data-a="reopen">Turn the lights back on</button></div>`;
+  if (v.closed) return `<p class="k">All done</p><h2>The house is asleep</h2><p>You’ll wake up to a clean one. Tomorrow’s checker is <b>${e(v.checker(shift(day, 1)).name)}</b>.</p><div class="row"><button class="main" data-a="score">See the scoreboard</button><button data-a="reopen">Turn the lights back on</button></div>`;
+  if (v.off) return `<p class="k">No jobs tonight</p><h2>Night off</h2><p>It doesn’t count for or against anyone.</p><div class="row"><button data-a="off" data-v="${day}">Night’s back on</button></div>`;
   const boss = mine === c.id, own = v.open.filter((s) => v.item(s.id).who === mine), others = v.open.filter((s) => v.item(s.id).who !== mine);
   if (boss && v.toLook.length) {
     const s = v.toLook[0], t = v.item(s.id);
@@ -178,6 +189,68 @@ function tick() {
   const s = Math.ceil((timer - Date.now()) / 1000);
   c.textContent = !timer ? 'Start a 10-minute timer' : s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} left, tap to stop` : 'Time’s up! Tap to clear';
 }
+
+/* ---------- scoreboard ---------- */
+const COUCH = '<svg viewBox="0 0 200 120" aria-hidden="true"><ellipse cx="100" cy="112" rx="92" ry="7" fill="#d5e5de"/><path d="M34 104h10v10H34zM156 104h10v10h-10z" fill="#4c1a1c"/><rect x="28" y="30" width="144" height="60" rx="16" fill="#a93c2d"/><rect x="28" y="70" width="144" height="36" rx="8" fill="#dd5b45"/><rect x="14" y="54" width="28" height="52" rx="13" fill="#c44a38"/><rect x="158" y="54" width="28" height="52" rx="13" fill="#c44a38"/><path d="M99 28c21 0 31 17 30 36-1 20-12 32-30 32S70 84 70 63c0-20 10-35 29-35z" fill="#d9a766"/><path d="M99 28c21 0 31 17 30 36-1 20-12 32-30 32 14-9 19-20 18-36-1-15-7-27-18-32z" fill="#bf8b4c"/><g fill="#8f6331"><circle cx="82" cy="44" r="2.500"/><circle cx="112" cy="80" r="2.500"/><circle cx="84" cy="82" r="2"/></g><path d="M82 58h12M102 58h12" stroke="#2b1a10" stroke-width="3.500" stroke-linecap="round"/><path d="M91 72q7 4 14 0" fill="none" stroke="#2b1a10" stroke-width="3" stroke-linecap="round"/><path d="M128 70l18 6" stroke="#bf8b4c" stroke-width="7" stroke-linecap="round"/><rect x="140" y="66" width="9" height="22" rx="3" fill="#0b2b30" transform="rotate(14 144 77)"/></svg>';
+const COUCH_TAG = '<svg class="ct" viewBox="0 0 24 16" role="img" aria-label=", has the couch trophy"><path d="M5 1h14a3 3 0 0 1 3 3v3H2V4a3 3 0 0 1 3-3z" fill="#7c2a2c"/><path d="M0 7a2 2 0 0 1 4 0v3h16V7a2 2 0 0 1 4 0v7H0z" fill="#dd5b45"/></svg>';
+const scores = (n) => { const h = get('home/main'); return report(log || [], h.people, today(), n, shift(h.anchor, 1)); };
+const namesOf = (L) => L.map((s) => e(s.name)).join(' and ');
+const nice = (d, o = { weekday: 'short', month: 'short', day: 'numeric' }) => asDate(d).toLocaleDateString(undefined, o);
+const clock = (ts) => new Date(ts).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+// Columns of the graph: single nights, or weeks when there are too many nights to tap.
+function columns(R) {
+  if (range < 90) return R.nights.map((n) => ({ from: n.day, to: n.day, label: nice(n.day), off: !n.counts, per: n.per }));
+  const out = [];
+  for (let end = R.nights.length; end > 0; end -= 7) {
+    const part = R.nights.slice(Math.max(0, end - 7), end), per = {};
+    for (const n of part) for (const [id, x] of Object.entries(n.per)) { per[id] ||= { finished: 0, missed: 0 }; per[id].finished += x.finished; per[id].missed += x.missed; }
+    out.unshift({ from: part[0].day, to: part.at(-1).day, label: `${nice(part[0].day, { month: 'short', day: 'numeric' })} to ${nice(part.at(-1).day, { month: 'short', day: 'numeric' })}`, off: part.every((n) => !n.counts), per });
+  }
+  return out;
+}
+function drawReport() {
+  $('sub').textContent = 'Points, graph and receipts';
+  const h = get('home/main'), v = now(), el = $('report').firstElementChild;
+  const pills = `<div class="pick" role="group" aria-label="How far back">${[[7, '7 nights'], [30, '30 nights'], [90, '90 nights']].map(([n, t]) => `<button id="rg-${n}" data-a="range" data-v="${n}" style="--c:#ffe08a" aria-pressed="${range === n}">${t}</button>`).join('')}</div>`;
+  const head = `<div class="rephead"><h2>Scoreboard</h2><button data-a="home">Back to tonight</button></div>${pills}`;
+  if (!log) { html(el, head + '<p>Fetching the log.</p>'); return; }
+  const R = scores(range), most = Math.max(1, ...R.board.map((s) => s.points)), since = shift(h.anchor, 1);
+  const trophies = `<div class="trophies"><div class="troph"><h3>${R.top.length ? `${namesOf(R.top)} ${R.top.length > 1 ? 'are tied on top' : 'is on top'}` : 'Nobody’s on the board yet'}</h3><p>${R.top.length ? `${R.top[0].points} points. Top spot picks the music tomorrow.` : 'Finish a job to get the first points.'}</p></div>
+  <div class="troph couch">${COUCH}<h3>${R.couch.length ? `The couch has claimed ${namesOf(R.couch)}` : R.warm ? 'The couch is empty' : 'The couch is waiting'}</h3>${R.couch.length ? R.couch.map((s) => `<p>${R.couch.length > 1 ? `<b>${e(s.name)}:</b> ` : ''}${e(roast(s, today()))}</p>`).join('') + '<p class="k">Finish what you’re given and it lets go.</p>' : `<p>${R.warm ? 'Nobody left anything undone. Suspicious.' : 'It needs to see someone get three chances before it picks a favorite.'}</p>`}</div></div>`;
+  const board = `<h3>Standings</h3><ol class="board">${R.board.map((s) => `<li><span class="rk">${s.rank}</span><div><div class="bl"><b>${e(s.name)}</b><b>${s.points}</b></div><div class="bar"><i style="width:${(s.points / most) * 100}%;background:${color(v, s.id)}"></i></div><p>${s.given ? `Finished ${s.finished} of ${count(s.given, 'job')}, ${s.first} first try` : 'No jobs yet'}${s.turns ? `. Closed ${s.kept} of ${count(s.turns, 'checker night')}` : ''}.</p></div></li>`).join('')}</ol><p class="hint">${POINTS.job} points for a finished job, ${POINTS.first} more if it passes first try, ${POINTS.night} for the checker when the lights go out. The couch goes by the share of jobs and checker nights left undone, so being handed fewer jobs can’t land you on it.</p>`;
+  const C = columns(R), up1 = Math.max(1, ...C.flatMap((c) => Object.values(c.per).map((x) => x.finished))), dn = Math.max(...C.flatMap((c) => Object.values(c.per).map((x) => x.missed)), 0);
+  const sel = C.find((c) => c.from <= picked && picked <= c.to) || C.at(-1), si = C.indexOf(sel);
+  const U = 52, D = dn ? Math.max(14, Math.round((U * dn) / up1)) : 0, dk = Math.min(D, 40);
+  const graph = `<h3>Who did what, ${range < 90 ? 'night by night' : 'week by week'}</h3><p class="hint key"><i></i>Above the line: jobs finished${dn ? '<i class="un"></i>Below: left undone' : ''}. Tap ${range < 90 ? 'a night' : 'a week'}.</p>
+  <div id="graph" tabindex="0" role="group" aria-label="Graph. Use the left and right arrow keys to move between ${range < 90 ? 'nights' : 'weeks'}." style="--n:${C.length};--s:${si}"><span class="pickline"></span>${h.people.map((p) => `<div class="grow"><b>${e(p.name)}</b><div class="cols2" style="height:${U + dk + 1}px;--u:${U}px">${C.map((c) => { const x = c.per[p.id]; return `<span class="${c.off ? 'offn' : ''}">${x.finished ? `<i style="bottom:${dk + 1}px;height:${(x.finished / up1) * U}px;background:${color(v, p.id)}"></i>` : ''}${x.missed ? `<i class="un" style="top:${U + 1}px;height:${(x.missed / dn) * dk}px"></i>` : ''}</span>`; }).join('')}</div></div>`).join('')}<div class="ax"><span>${e(C[0].label)}</span><span>${range < 90 ? 'Tonight' : 'This week'}</span></div></div>
+  <p id="read" aria-live="polite"><b>${e(sel.label)}</b>: ${sel.off ? (sel.to < since ? 'before you started.' : 'night off, doesn’t count.') : h.people.map((p) => { const x = sel.per[p.id]; return `${e(p.name)} ${x.finished} done${x.missed ? `, ${x.missed} left` : ''}`; }).join(' · ')}</p>`;
+  const shown = R.nights.filter((n) => n.day >= since && n.day >= sel.from && n.day <= sel.to).reverse();
+  const receipts = `<h3>The receipts</h3>${shown.map((n) => receipt(n, h)).join('') || '<p>Nothing logged for then. Pick another night on the graph.</p>'}`;
+  html(el, head + trophies + `<div class="two"><section>${board}</section><section>${graph}</section></div><section>${receipts}</section>`);
+}
+function receipt(n, h) {
+  const who = (id) => e(h.people.find((p) => p.id === id)?.name || 'Someone');
+  const given = {}, rows = [];
+  for (const [ts, , kind, w, spot, name, by, phone] of n.events) {
+    const job = `<b>${e(name)}</b>`, at = phone && by && phone !== by ? ` <span class="hint">(on ${who(phone)}’s phone)</span>` : '';
+    if (kind === 'give') given[spot] = ts;
+    const mins = Math.round((ts - given[spot]) / 6e4);
+    const text = { give: `${who(by)} gave ${job} to ${by === w ? 'themselves' : who(w)}`, done: `${who(w)} finished ${job}${given[spot] && mins >= 1 && mins < 600 ? `, ${count(mins, 'minute')} after getting it` : ''}`, back: `${who(by)} sent ${job} back to ${who(w)}`, pass: `${who(by)} passed ${job}`, fine: `${who(by)} said ${job} was fine`, undo: `${who(by)} wants another look at ${job}`, close: `${who(by)} turned out the lights`, reopen: `${who(by)} turned the lights back on`, off: `${who(by)} called a night off`, on: `${who(by)} put the night back on` }[kind];
+    if (text) rows.push(`<li><time>${clock(ts)}</time><span>${text}${at}</span></li>`);
+  }
+  const over = n.day < today();
+  return `<div class="rcpt"><div class="rephead"><h4>${e(nice(n.day, { weekday: 'long', month: 'long', day: 'numeric' }))}</h4><span>${n.off ? 'Night off' : n.closed ? 'House asleep' : over ? 'Lights left on' : 'Still going'}</span></div><p>${n.turn ? `Checker: ${who(n.turn)}` : 'No checker recorded'}</p>${rows.length ? `<ol>${rows.join('')}</ol>` : '<p>Nobody tapped anything.</p>'}<button data-a="off" data-v="${n.day}" data-w="${n.off ? '' : 1}">${n.off ? 'Count this night' : 'Don’t count this night'}</button></div>`;
+}
+function pickAt(i) { const C = columns(scores(range)); picked = C[Math.max(0, Math.min(C.length - 1, i))].to; draw(); }
+document.addEventListener('click', (ev) => { // anywhere in a column counts, so thin ones are still easy to hit
+  const g = ev.target.closest('#graph'), c = g?.querySelector('.cols2'); if (!c) return;
+  const r = c.getBoundingClientRect(), n = +g.style.getPropertyValue('--n'); if (ev.clientX >= r.left && ev.clientX <= r.right) pickAt(Math.floor(((ev.clientX - r.left) / r.width) * n));
+});
+document.addEventListener('keydown', (ev) => {
+  const g = $('graph'), d = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+  if (d && g && document.activeElement === g) { ev.preventDefault(); pickAt(+g.style.getPropertyValue('--s') + d); }
+});
 
 /* ---------- reminders and login ---------- */
 const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -263,6 +336,10 @@ const act = {
   timer() { timer = timer ? 0 : Date.now() + 6e5; ls.set('lo-timer', timer || ''); tick(); },
   ck(v) { setNight({ checker: v, away: (now().night().away || []).filter((x) => x !== v) }); },
   aw(v) { const n = now().night(), a = flip(n.away || [], v); if (a.length >= now().people.length) { toast('Somebody has to be home.'); return; } setNight({ away: a, checker: n.checker === v ? null : n.checker }); },
+  score() { screen = 'report'; picked = null; draw(); refreshLog(); scrollTo(0, 0); },
+  home() { screen = 'home'; draw(); scrollTo(0, 0); },
+  range(v) { range = +v; picked = null; draw(); },
+  async off(v, w) { if (!await ask({ op: 'off', day: v, off: !!w, as: me() })) toast('That didn’t save. Try it again.'); },
   edit() { edit(); scrollTo(0, 0); },
   cancel() { draft = null; screen = 'home'; draw(); scrollTo(0, 0); },
   addp() { draft.people.push({ id: newId('p'), name: '' }); form(); $('pn' + (draft.people.length - 1)).focus(); },

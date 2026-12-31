@@ -70,6 +70,13 @@ On a shared tablet, sign in once and tap a name at the top to switch who's using
 - **When the look-round is finished:** each person with jobs, in one message.
 - **When a job comes back**, and to the checker **when everything is ready for the final check**.
 
+## The scoreboard
+
+- **Points:** 2 for a finished job, 1 more if it passes first try, 3 for the checker when the lights go out.
+- **The couch** goes to whoever left the biggest share of their jobs and checker nights undone. Someone needs three chances before it can pick them, and nobody gets it if nothing was left undone.
+- **What doesn't count:** the night you set up, nights nobody did anything, and nights marked off. You can mark tonight off on the main screen, or a past night in the receipts.
+- **The receipts** are the log that every number comes from: who, what, when, and whose phone it was tapped on. It's kept in your Cloudflare account for about 13 months, and the page shows the last 90 nights.
+
 ## If something's off
 
 | You see | Try |
@@ -92,6 +99,7 @@ npm run dev    # http://dad.localhost:8787, http://mom.localhost:8787: pretend l
 ```
 
 - `public/house.js`: the rules (whose turn, what's left), shared by the page and the Worker
+- `public/report.js`: the points, the couch and the teasing
 - `public/app.js`: the page
 - `src/access.js`: the login check
 - `src/house-object.js`: storage, live updates, reminders
