@@ -35,12 +35,15 @@ You need your Cloudflare team name first: **Zero Trust > Settings > Team name an
 
 ### 3. Put the login in front of the app
 
-1. In **Workers & Pages**, open **lightsout**, then **Settings > Domains & Routes**.
-2. Next to the `workers.dev` address, choose **Enable Cloudflare Access**. It shows two values. Keep them for step 4.
-3. Choose **Manage Cloudflare Access** and set:
-   - **Policy:** allow only your family's email addresses.
+**Don't use the Worker's own Access tab ("Protect this Worker behind Access").** That kind [doesn't support WebSockets](https://developers.cloudflare.com/workers/configuration/cloudflare-access/), which this app needs for live updates: it would load and then never connect. Protect the address instead:
+
+1. Go to **Zero Trust > Access controls > Applications > Create new application > Self-hosted and private**.
+2. Choose **Add public hostname** and enter the app's full address, `lightsout.<your-name>.workers.dev`. If the domain isn't in the dropdown, choose **Switch to custom input**. Leave the path empty.
+3. Add a policy with the action **Allow** that includes **Emails**, and list only your family's addresses.
+4. Set:
    - **Login methods:** Google. Add **One-time PIN** if a kid's Google account can't sign in, and they'll get a code by email instead.
    - **Session duration:** one month, so nobody has to sign in every night.
+5. Save, then edit the application and copy the **Application Audience (AUD) Tag** from **Additional settings** for step 4.
 
 ### 4. Tell the app about the login
 
@@ -72,6 +75,7 @@ On a shared tablet, sign in once and tap a name at the top to switch who's using
 | You see | Try |
 | --- | --- |
 | **Almost there** | `TEAM_DOMAIN` or `POLICY_AUD` is missing (step 4). |
+| It loads, then says **No connection** | The Worker's own Access tab is on. Turn it off and use step 3. |
 | **Not signed in** | Access isn't on for this address (step 3), or one of the two values doesn't match. |
 | Google says the app is blocked or in testing | Add that person as a test user (step 2). |
 | A supervised kid's account is refused | Allow third-party apps in Family Link, or use the one-time PIN. |
