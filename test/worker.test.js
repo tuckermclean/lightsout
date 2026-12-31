@@ -157,8 +157,8 @@ test('kids do jobs and turn out the lights, grown-ups change things, and it hold
   assert.match(await why(kid, { op: 'iam', person: 'm' }), /Ask a grown-up/);
   assert.ok(await kid.put('k', [`${N}/items/hall`, { s: 'pass' }])); assert.ok(await kid.put('k', [N, { away: [], closedAt: 5, by: 'k' }]));
 
-  assert.ok(await kid.ask({ op: 'name', person: 'k', name: '  Captain   Boo ' }));
-  assert.equal((await dad.until((m) => m.t === 'docs' && m.docs[0][1]?.people?.[2].name === 'Captain Boo')).docs[0][1].people[2].id, 'k');
+  assert.ok(await kid.ask({ op: 'name', person: 'k', name: '  Captain   Sock ' }));
+  assert.equal((await dad.until((m) => m.t === 'docs' && m.docs[0][1]?.people?.[2].name === 'Captain Sock')).docs[0][1].people[2].id, 'k');
   assert.match(await why(kid, { op: 'name', person: 'd', name: 'Butler' }), /own name/); assert.match(await why(kid, { op: 'name', person: 'k', name: 'dad' }), /already has/); assert.match(await why(kid, { op: 'name', person: 'k', name: '  ' }), /1 to 20/);
 
   assert.match(await why(dad, { op: 'put', as: 'k', docs: [['home/main', home]] }), /grown-ups/, 'a grown-up phone lent to the kid');
