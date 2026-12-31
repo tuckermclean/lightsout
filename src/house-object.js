@@ -5,6 +5,7 @@ import { view, clean, cleanName, houseDay, nextAt, shift, isOpen } from '../publ
 import { cleanSub, newVapidKeys, send } from './push.js';
 
 const KEEP_NIGHTS = 60, KEEP_LOG = 400, REPORT_NIGHTS = 92;
+const PER_MINUTE = 300, LOG_A_NIGHT = 2000, PHONES_EACH = 6;
 
 /** A refusal with something useful to tell the person. */
 class Refused extends Error { constructor(say) { super(say); this.say = say; } }
@@ -31,7 +32,15 @@ export class House extends DurableObject {
       CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, who TEXT, spot TEXT, name TEXT, by_ TEXT, phone TEXT);
       CREATE INDEX IF NOT EXISTS events_day ON events (day);
       CREATE TABLE IF NOT EXISTS faces (email TEXT PRIMARY KEY, url TEXT NOT NULL, ts INTEGER NOT NULL, type TEXT NOT NULL, body BLOB NOT NULL);
-      CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS removed (email TEXT PRIMARY KEY, name TEXT NOT NULL, ts INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS asks (email TEXT PRIMARY KEY, person TEXT NOT NULL, ts INTEGER NOT NULL);`);
+    // Changes to tables that already hold data, each run once.
+    if (+(this.meta('schema') || 1) < 2) ctx.storage.transactionSync(() => {
+      this.sql.exec('ALTER TABLE subs ADD COLUMN email TEXT');
+      this.meta('schema', '2');
+    });
+    this.pace = new Map();
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
@@ -80,14 +89,49 @@ export class House extends DurableObject {
   async fetch(request) {
     const email = request.headers.get('x-email'), exp = +request.headers.get('x-exp');
     this.meta('origin', new URL(request.url).origin);
-    const vapid = await this.vapid();
     const { 0: client, 1: server } = new WebSocketPair();
+    if (this.isRemoved(email)) {
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ email, exp: 0 });
+      server.send(JSON.stringify({ t: 'out' })); server.close(4403, 'Removed');
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    await this.vapid();
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ email, exp });
-    server.send(JSON.stringify({ t: 'all', docs: this.recent(), me: this.personFor(email), email, faces: this.faces(), push: vapid.publicKey }));
+    server.send(this.welcome(email));
     return new Response(null, { status: 101, webSocket: client });
   }
-  personFor(email) { return this.sql.exec('SELECT person FROM logins WHERE email = ?', email).toArray()[0]?.person ?? null; }
+  /** What a phone gets when it connects. Someone who hasn't picked a person yet only gets the names to pick from. */
+  welcome(email) {
+    const me = this.personFor(email), home = this.get('home/main'), push = JSON.parse(this.meta('vapid')).publicKey;
+    if (!me) return JSON.stringify({ t: 'all', docs: home ? { 'home/main': home } : {}, me, email, faces: {}, push, asked: this.sql.exec('SELECT person FROM asks WHERE email = ?', email).toArray()[0]?.person ?? null });
+    return JSON.stringify({ t: 'all', docs: this.recent(), me, email, faces: this.faces(), push, asks: this.grown(me) ? this.asks() : [] });
+  }
+  /** Who this login is, or null when they haven't picked or that person is gone. */
+  personFor(email) {
+    const id = this.sql.exec('SELECT person FROM logins WHERE email = ?', email).toArray()[0]?.person;
+    return id && this.get('home/main')?.people.some((p) => p.id === id) ? id : null;
+  }
+  isRemoved(email) { return this.sql.exec('SELECT 1 FROM removed WHERE email = ?', email).toArray().length > 0; }
+  asks() { return this.sql.exec('SELECT email, person FROM asks ORDER BY ts').toArray(); }
+  sockets(test) { return this.ctx.getWebSockets().filter((ws) => { const { email } = ws.deserializeAttachment() || {}; return email && test(email); }); }
+  tellGrownups() {
+    const s = JSON.stringify({ t: 'asks', asks: this.asks() });
+    for (const ws of this.sockets((email) => this.grown(this.personFor(email)))) try { ws.send(s); } catch { /* closing */ }
+  }
+  /** Ends everything a login had here: who they are, their notifications and their open screens. */
+  cutOff(email, code) {
+    const person = this.sql.exec('SELECT person FROM logins WHERE email = ?', email).toArray()[0]?.person ?? '';
+    this.sql.exec('DELETE FROM subs WHERE email = ? OR (email IS NULL AND person = ?)', email, person);
+    this.sql.exec('DELETE FROM logins WHERE email = ?', email);
+    this.sql.exec('DELETE FROM asks WHERE email = ?', email);
+    if (code === 4403) this.sql.exec('DELETE FROM faces WHERE email = ?', email);
+    for (const ws of this.sockets((e) => e === email)) {
+      if (code === 4403) try { ws.send(JSON.stringify({ t: 'out' })); } catch { /* closing */ }
+      try { ws.close(code, 'Signed out of this house'); } catch { /* already closed */ }
+    }
+  }
   /** Grown-up powers go by the login, and pause while the screen is lent to a kid. */
   grown(person, as) {
     const people = this.get('home/main')?.people || [], find = (id) => people.find((p) => p.id === id);
@@ -111,7 +155,7 @@ export class House extends DurableObject {
   }
   /** {person: version} for everyone with a picture. */
   faces() { return Object.fromEntries(this.sql.exec('SELECT person, ts FROM faces JOIN logins USING (email) ORDER BY ts').toArray().map((r) => [r.person, r.ts])); }
-  face(person) { return this.sql.exec('SELECT type, body FROM faces JOIN logins USING (email) WHERE person = ? ORDER BY ts DESC LIMIT 1', person).toArray()[0] || null; }
+  face(person, email) { return !this.personFor(email) || this.isRemoved(email) ? null : this.sql.exec('SELECT type, body FROM faces JOIN logins USING (email) WHERE person = ? ORDER BY ts DESC LIMIT 1', person).toArray()[0] || null; }
 
   recent() {
     const h = this.get('home/main'), from = h ? shift(houseDay(Date.now(), h.tz), -4) : '';
@@ -125,8 +169,12 @@ export class House extends DurableObject {
     return true;
   }
   tellAll(msg) {
-    const s = JSON.stringify(msg);
-    for (const ws of this.ctx.getWebSockets()) { if (this.expired(ws)) continue; try { ws.send(s); } catch { /* closing */ } }
+    const s = JSON.stringify(msg), names = msg.t === 'docs' && msg.docs.filter(([p]) => p === 'home/main');
+    for (const ws of this.ctx.getWebSockets()) {
+      if (this.expired(ws)) continue;
+      const { email } = ws.deserializeAttachment();
+      try { if (this.personFor(email)) ws.send(s); else if (names?.length && !this.isRemoved(email)) ws.send(JSON.stringify({ t: 'docs', docs: names })); } catch { /* closing */ }
+    }
   }
 
   async webSocketMessage(ws, raw) {
@@ -149,8 +197,32 @@ export class House extends DurableObject {
     try { return cleanName(name, people, id); }
     catch (err) { throw new Refused(err.message === 'name taken' ? 'Somebody already has that name.' : 'Names need 1 to 20 letters.'); }
   }
+  /** Stops one login from flooding the house. */
+  slow(email) {
+    const minute = Math.floor(Date.now() / 6e4), p = this.pace.get(email);
+    if (p?.minute === minute) { if (++p.n > PER_MINUTE) throw new Refused('That’s a lot of taps. Wait a minute and try again.'); }
+    else this.pace.set(email, { minute, n: 1 });
+  }
+  /** Checks a change against what the house holds: only around tonight, only real spots and people. */
+  fits(docs, was, home, email) {
+    const people = home?.people || [], today = home && houseDay(Date.now(), home.tz);
+    for (const [p, v] of docs) {
+      const [top, day, , spot] = p.split('/');
+      if (top !== 'nights') continue;
+      if (!home || day < shift(today, -1) || day > shift(today, 1)) throw new Error('not tonight');
+      if (!v || !spot) continue;
+      const planned = docs.find(([q]) => q === 'spots/' + spot);
+      if (planned ? !planned[1] : !this.get('spots/' + spot)) throw new Error('no such spot');
+      if (v.who && v.who !== was.get(p)?.who && !people.some((x) => x.id === v.who)) throw new Error('no such person');
+      if (this.sql.exec('SELECT COUNT(*) AS n FROM events WHERE day = ?', day).one().n > LOG_A_NIGHT) throw new Refused('Too many changes tonight.');
+    }
+  }
   async handle(ws, m) {
     const { email } = ws.deserializeAttachment(), phone = this.personFor(email);
+    if (this.isRemoved(email)) throw new Error('removed');
+    this.slow(email);
+    // Until someone has picked who they are, all they can do is pick, or set up a brand new house.
+    if (!phone && m.op !== 'iam' && !(m.op === 'put' && !this.get('home/main'))) throw new Refused('Pick who you are first.');
     if (m.op === 'put') {
       if (!Array.isArray(m.docs) || !m.docs.length || m.docs.length > 60) throw new Error('bad batch');
       const docs = m.docs.map(([p, v]) => [p, clean(p, v)]);
@@ -164,6 +236,7 @@ export class House extends DurableObject {
         if (top !== 'nights' || !v || rest(v) !== rest(old)) throw new Refused(GROWNUPS); // turning out the lights is fine
       }
       const home = docs.find(([p]) => p === 'home/main')?.[1];
+      this.fits(docs, was, home || before?.home, email);
       if (home) {
         for (const p of home.people) p.name = this.name(p.name, home.people, p.id);
         if (!home.people.some((p) => !p.kid)) throw new Refused('Someone has to be the grown-up.');
@@ -178,6 +251,14 @@ export class House extends DurableObject {
         for (const [p, v] of docs) this.logChange(p, was.get(p), v, by, phone);
         this.logTurn();
       });
+      if (home && before) for (const gone of before.people.filter((p) => !home.people.some((x) => x.id === p.id))) {
+        for (const { email: e } of this.sql.exec('SELECT email FROM logins WHERE person = ?', gone.id).toArray()) {
+          this.sql.exec('INSERT OR REPLACE INTO removed VALUES (?, ?, ?)', e, gone.name, Date.now());
+          this.cutOff(e, 4403);
+        }
+        this.sql.exec('DELETE FROM subs WHERE person = ?', gone.id);
+        this.sql.exec('DELETE FROM asks WHERE person = ?', gone.id);
+      }
       this.tellAll({ t: 'docs', docs });
       if (docs.some(([p]) => p === 'home/main')) await this.schedule();
       this.ctx.waitUntil(this.notify(before, docs, was, m.as));
@@ -194,12 +275,30 @@ export class House extends DurableObject {
       });
       this.tellAll({ t: 'docs', docs: [[path, v]] });
     } else if (m.op === 'iam') {
-      if (!this.get('home/main')?.people.some((p) => p.id === m.person)) throw new Error('nobody by that id');
+      const people = this.get('home/main')?.people || [], pick = people.find((p) => p.id === m.person), now = people.find((p) => p.id === phone);
+      if (!pick) throw new Error('nobody by that id');
       // Otherwise a kid could become a grown-up by picking one.
-      if (phone && phone !== m.person && this.get('home/main').people.some((p) => p.id === phone && p.kid)) throw new Refused('Ask a grown-up to change who you are.');
+      if (now?.kid && now.id !== pick.id) throw new Refused('Ask a grown-up to change who you are.');
       if (this.sql.exec('SELECT email FROM logins WHERE person = ? AND email <> ?', m.person, email).toArray().length) throw new Refused('Someone else is already signed in as them. A grown-up can disconnect them under “Edit people and spots”.');
-      this.sql.exec('INSERT OR REPLACE INTO logins VALUES (?, ?)', email, m.person);
-      this.tellAll({ t: 'faces', faces: this.faces() });
+      // The first grown-up walks in. After that, a grown-up has to let the next one in.
+      if (!pick.kid && !now && this.sql.exec('SELECT person FROM logins').toArray().some((l) => people.some((p) => p.id === l.person && !p.kid))) {
+        this.sql.exec('INSERT OR REPLACE INTO asks VALUES (?, ?, ?)', email, pick.id, Date.now());
+        this.tellGrownups();
+        this.ctx.waitUntil(Promise.all(people.filter((p) => !p.kid && p.id !== pick.id).map((p) => this.push(p.id, { title: `Someone wants to join as ${pick.name}`, body: 'Open the app to let them in.' }))));
+        return { asked: pick.id };
+      }
+      this.letIn(email, pick.id);
+    } else if (m.op === 'answer') {
+      if (!this.grown(phone, m.as)) throw new Refused(GROWNUPS);
+      const who = String(m.email), a = this.sql.exec('SELECT person FROM asks WHERE email = ?', who).toArray()[0];
+      if (!a) throw new Refused('They’re not waiting any more.');
+      if (m.yes && this.sql.exec('SELECT 1 FROM logins WHERE person = ? AND email <> ?', a.person, who).toArray().length) throw new Refused('Someone else is already signed in as them.');
+      if (m.yes) this.letIn(who, a.person);
+      else { this.sql.exec('DELETE FROM asks WHERE email = ?', who); for (const s of this.sockets((e) => e === who)) try { s.send(this.welcome(who)); } catch { /* closing */ } }
+      this.tellGrownups();
+    } else if (m.op === 'unblock') {
+      if (!this.grown(phone, m.as)) throw new Refused(GROWNUPS);
+      this.sql.exec('DELETE FROM removed WHERE email = ?', String(m.email));
     } else if (m.op === 'name') { // your own name, whoever you are
       const h = this.get('home/main');
       if (m.person !== phone && !this.grown(phone)) throw new Refused('You can only change your own name.');
@@ -209,22 +308,30 @@ export class House extends DurableObject {
       this.tellAll({ t: 'docs', docs: [['home/main', v]] });
     } else if (m.op === 'logins') {
       if (!this.grown(phone, m.as)) throw new Refused(GROWNUPS);
-      return this.sql.exec('SELECT email, person FROM logins ORDER BY email').toArray();
+      return { logins: this.sql.exec('SELECT email, person FROM logins ORDER BY email').toArray(), removed: this.sql.exec('SELECT email, name FROM removed ORDER BY ts DESC').toArray() };
     } else if (m.op === 'disconnect') {
       if (!this.grown(phone, m.as)) throw new Refused(GROWNUPS);
       if (m.email === email) throw new Refused('That’s you. Use “That’s not me” instead.');
-      this.sql.exec('DELETE FROM logins WHERE email = ?', String(m.email));
-      for (const other of this.ctx.getWebSockets()) if (other.deserializeAttachment()?.email === m.email) other.close(4000, 'Pick again');
+      this.cutOff(String(m.email), 4000);
       this.tellAll({ t: 'faces', faces: this.faces() });
     } else if (m.op === 'sub') {
       const sub = cleanSub(m.sub);
-      if (!this.get('home/main')?.people.some((p) => p.id === m.person)) throw new Error('nobody by that id');
-      if (this.sql.exec('SELECT COUNT(*) AS n FROM subs').one().n >= 30) throw new Error('too many phones');
-      this.sql.exec('INSERT OR REPLACE INTO subs VALUES (?, ?, ?)', sub.endpoint, JSON.stringify(sub), m.person);
+      // Always for the person signed in, whoever the phone says it is.
+      this.sql.exec('INSERT OR REPLACE INTO subs (endpoint, body, person, email) VALUES (?, ?, ?, ?)', sub.endpoint, JSON.stringify(sub), phone, email);
+      this.sql.exec('DELETE FROM subs WHERE email = ? AND rowid NOT IN (SELECT rowid FROM subs WHERE email = ? ORDER BY rowid DESC LIMIT ?)', email, email, PHONES_EACH);
       if (m.hello) this.ctx.waitUntil(this.pushSubs([{ body: JSON.stringify(sub), endpoint: sub.endpoint }], { title: 'Reminders are on', body: 'You’ll hear about your nights and your jobs here.' }));
     } else if (m.op === 'unsub') {
-      this.sql.exec('DELETE FROM subs WHERE endpoint = ?', String(m.endpoint));
+      this.sql.exec('DELETE FROM subs WHERE endpoint = ? AND (email = ? OR email IS NULL)', String(m.endpoint), email);
     } else throw new Error('unknown message');
+  }
+
+  letIn(email, person) {
+    // Someone who becomes another person takes their phones with them.
+    this.sql.exec('INSERT OR REPLACE INTO logins VALUES (?, ?)', email, person);
+    this.sql.exec('UPDATE subs SET person = ? WHERE email = ?', person, email);
+    this.sql.exec('DELETE FROM asks WHERE email = ?', email);
+    for (const ws of this.sockets((e) => e === email)) try { ws.send(this.welcome(email)); } catch { /* closing */ }
+    this.tellAll({ t: 'faces', faces: this.faces() });
   }
 
   /* ---------- notifications ---------- */
@@ -270,7 +377,7 @@ export class House extends DurableObject {
     await this.schedule();
     const day = houseDay(Date.now(), h.tz), v = this.now();
     const old = shift(day, -KEEP_NIGHTS);
-    this.sql.exec("DELETE FROM docs WHERE path LIKE 'nights/%' AND path < ?", 'nights/' + old);
+    this.sql.exec("DELETE FROM docs WHERE path LIKE 'nights/%' AND (path < ? OR path > ?)", 'nights/' + old, 'nights/' + shift(day, 2));
     this.sql.exec('DELETE FROM events WHERE day < ?', shift(day, -KEEP_LOG));
     this.logTurn();
     if (!h.remind || v.closed || v.off || !v.active.length || this.meta('reminded') === day) return;

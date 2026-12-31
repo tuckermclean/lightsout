@@ -94,7 +94,12 @@ test('a whole night on two phones, with notifications', async () => {
   assert.equal(await dad.ask({ op: 'iam', person: 'nobody' }), false);
 
   const mom = await phone('mom@x.com');
-  assert.equal(mom.all.docs['home/main'].people.length, 3); assert.ok(await mom.ask({ op: 'iam', person: 'm' }));
+  assert.deepEqual(Object.keys(mom.all.docs), ['home/main'], 'only the names to pick from');
+  assert.deepEqual(await mom.ask({ op: 'iam', person: 'm' }), { asked: 'm' });
+  assert.deepEqual((await dad.until((m) => m.t === 'asks')).asks, [{ email: 'mom@x.com', person: 'm' }]);
+  assert.equal(await mom.ask({ op: 'answer', email: 'mom@x.com', yes: true }), false, 'nobody lets themselves in');
+  assert.ok(await dad.ask({ op: 'answer', email: 'mom@x.com', yes: true, as: 'd' }));
+  assert.equal(Object.keys((await mom.until((m) => m.t === 'all' && m.me === 'm')).docs).length, 4);
   const keys = { dad: fakePhoneKeys('dad'), mom: fakePhoneKeys('mom') };
   assert.ok(await dad.ask({ op: 'sub', person: 'd', sub: keys.dad.sub })); assert.ok(await mom.ask({ op: 'sub', person: 'm', sub: keys.mom.sub, hello: true }));
   assert.deepEqual((await inbox(keys, 1)).map((x) => [x.to, x.title]), [['mom', 'Reminders are on']]);
@@ -150,7 +155,7 @@ test('kids do jobs and turn out the lights, grown-ups change things, and it hold
   const dad = await phone('dad@x.com'), kid = await phone('kid@x.com'), home = dad.all.docs['home/main'], N = `nights/${day}`;
   const why = async (p, m) => { const n = p.seen.length; assert.equal(await p.ask(m), false); return p.seen.slice(n).find((x) => x.t === 'no').say; };
   assert.match(await why(kid, { op: 'iam', person: 'd' }), /already signed in/);
-  assert.match(await why(kid, { op: 'put', as: 'd', docs: [['home/main', home]] }), /grown-ups/, 'not picked yet is not a grown-up');
+  assert.match(await why(kid, { op: 'put', as: 'd', docs: [['home/main', home]] }), /Pick who you are/, 'not picked yet can do nothing');
   assert.ok(await kid.ask({ op: 'iam', person: 'k' }));
   for (const docs of [[['home/main', home]], [['spots/table', null]], [[N, { away: ['k'] }]], [[N, { checker: 'm', away: [] }]], [[N, { off: true, away: [] }]], [[N, null]]]) assert.match(await why(kid, { op: 'put', as: 'd', docs }), /grown-ups/);
   for (const m of [{ op: 'off', day, off: true }, { op: 'logins' }, { op: 'disconnect', email: 'dad@x.com' }]) assert.match(await why(kid, { ...m, as: 'd' }), /grown-ups/);
@@ -165,7 +170,7 @@ test('kids do jobs and turn out the lights, grown-ups change things, and it hold
   assert.match(await why(dad, { op: 'put', as: 'd', docs: [['home/main', { ...home, people: home.people.map((p) => ({ ...p, kid: true })) }]] }), /grown-up/);
   assert.match(await why(dad, { op: 'put', as: 'd', docs: [['home/main', { ...home, people: home.people.slice(1) }]] }), /yourself/);
   assert.ok(await dad.put('d', ['home/main', { ...home, remind: '' }]));
-  assert.ok((await dad.ask({ op: 'logins', as: 'd' })).some((l) => l.email === 'kid@x.com' && l.person === 'k'));
+  assert.ok((await dad.ask({ op: 'logins', as: 'd' })).logins.some((l) => l.email === 'kid@x.com' && l.person === 'k'));
   assert.ok(await dad.ask({ op: 'disconnect', email: 'kid@x.com', as: 'd' })); assert.equal((await phone('kid@x.com')).all.me, null);
 });
 test('Google pictures are copied in, and only from Google', async () => {
@@ -176,4 +181,50 @@ test('Google pictures are copied in, and only from Google', async () => {
   const n = photos.length; await phone('dad@x.com', { custom: { picture: 'https://lh3.googleusercontent.com/a/dad=s96-c' } }); await phone('dad@x.com', { custom: { picture: 'https://evil.example/a.jpg' } }); await wait(150); assert.equal(photos.length, n);
   await phone('dad@x.com', { custom: { picture: 'https://lh3.googleusercontent.com/html' } }); await wait(150); assert.equal(await (await call('/api/face/d', await token('mom@x.com'))).text(), 'JPEG/a/dad=s192-c');
   const mom = await phone('mom@x.com'); assert.ok(mom.all.faces.m || await mom.until((m) => m.faces?.m), 'looked up when the login does not carry it');
+});
+
+test('removing or disconnecting someone ends everything they had', async () => {
+  const dad = await phone('dad@x.com'), home = dad.all.docs['home/main'], N = `nights/${day}`, spot = { name: 'Added later', done: 'x', adult: false, on: true, order: 9 };
+  const people = [{ id: 'd', name: 'Dad' }, { id: 'm', name: 'Mom' }, { id: 'k', name: 'Kid', kid: true }, { id: 'g', name: 'Gran' }];
+  assert.ok(await dad.put('d', ['home/main', { ...home, people, remind: '' }]));
+  await dad.put('d', [N, { away: [] }]);
+  const keys = { dad: fakePhoneKeys('dad'), kid: fakePhoneKeys('kid') };
+  const kid = await phone('kid@x.com'); assert.equal(await kid.ask({ op: 'iam', person: 'k' }), true);
+  assert.equal(await kid.ask({ op: 'sub', person: 'd', sub: keys.kid.sub }), true);
+  assert.ok(await dad.ask({ op: 'sub', person: 'd', sub: keys.dad.sub }));
+  const got = async (who, as) => { // hands the late spot to someone and says which phones rang
+    await dad.put('d', [`${N}/items/late`, null]); await wait(80); pushed.length = 0;
+    await dad.put(as, [`${N}/items/late`, { s: 'todo', who, k: [] }]); await wait(150);
+    return [...new Set(pushed.splice(0).map((p) => p.url.pathname.split('/').pop()))];
+  };
+  await dad.put('d', ['spots/late', spot]);
+  const dads = await got('d', 'k'); assert.ok(dads.includes('dad') && !dads.includes('kid'), 'a kid who signs up for Dad only hears about the kid');
+  assert.deepEqual(await got('k', 'd'), ['kid']);
+  // Disconnected: silent, and can't come back as a grown-up by picking a free one.
+  assert.ok(await dad.ask({ op: 'disconnect', email: 'kid@x.com', as: 'd' }));
+  assert.deepEqual(await got('k', 'd'), []);
+  const back = await phone('kid@x.com'); assert.deepEqual(await back.ask({ op: 'iam', person: 'g' }), { asked: 'g' });
+  const quiet = back.seen.length; await dad.put('d', ['spots/late', { ...spot, name: 'Private spot' }]); await wait(80);
+  assert.ok(!JSON.stringify(back.seen.slice(quiet)).includes('Private spot'), 'nothing arrives before they are in');
+  assert.equal(await back.ask({ op: 'report' }), false); assert.equal((await call('/api/face/d', await token('kid@x.com'))).status, 404);
+  assert.ok(await dad.ask({ op: 'answer', email: 'kid@x.com', yes: false, as: 'd' }));
+  assert.equal(await back.ask({ op: 'iam', person: 'k' }), true);
+
+  // Removed: cut off at once, and stays out until let back in.
+  const n = back.seen.length; assert.ok(await dad.put('d', ['home/main', { ...home, remind: '', people: people.filter((p) => p.id !== 'k') }]));
+  await back.until((m) => m.t === 'out'); await dad.put('d', ['spots/secret', { ...spot, name: 'Secret' }]); await wait(80);
+  assert.ok(!back.seen.slice(n).some((m) => JSON.stringify(m).includes('Secret')));
+  const res = await call('/api/ws', await token('kid@x.com'), { upgrade: 'websocket', origin: SITE }), heard = [];
+  res.webSocket.addEventListener('message', (ev) => heard.push(JSON.parse(ev.data))); res.webSocket.accept(); await wait(80);
+  assert.deepEqual(heard, [{ t: 'out' }]);
+  assert.ok((await dad.ask({ op: 'logins', as: 'd' })).removed.some((r) => r.email === 'kid@x.com'));
+  assert.ok(await dad.ask({ op: 'unblock', email: 'kid@x.com', as: 'd' })); assert.equal((await phone('kid@x.com')).all.me, null);
+});
+test('one person cannot fill up the house', async () => {
+  const dad = await phone('dad@x.com'), N = `nights/${day}`;
+  for (const p of ['nights/9999-12-30/items/late', 'nights/2020-01-01/items/late', `${N}/items/made-up`, 'nights/9999-12-30']) assert.equal(await dad.put('d', [p, p.includes('items') ? { s: 'pass' } : { away: [] }]), false, p);
+  assert.equal(await dad.put('d', [`${N}/items/late`, { s: 'todo', who: 'stranger' }]), false);
+  let ok = 0; for (let i = 0; i < 320; i++) ok += !!(await dad.put('d', [`${N}/items/late`, i % 2 ? { s: 'pass' } : null]));
+  assert.ok(ok > 200 && ok <= 300, `${ok} went through`);
+  const mom = await phone('mom@x.com'); assert.equal(Array.isArray(await mom.ask({ op: 'report' })), true, 'others are not slowed');
 });

@@ -32,7 +32,7 @@ const tab = {
 let docs = {}; // what the house has saved
 let sent = []; // taps not confirmed yet: {id, docs:[[path, value]], as, done}
 let screen = 'load', draft = null;
-let linked = null, borrowed = tab.get('lo-as'), email = '', pushKey = '', faces = {}, logins = [], why = ''; // who this login is, and who is using it right now
+let linked = null, borrowed = tab.get('lo-as'), email = '', pushKey = '', faces = {}, logins = [], removed = [], asks = [], asked = null, out = false, why = ''; // who this login is, and who is using it right now
 let log = null, range = 7, picked = null; // the scoreboard: its events, how many nights, and the night tapped
 let redo = {}, timer = +ls.get('lo-timer') || 0, hasSub = false;
 
@@ -41,6 +41,7 @@ let ws = null, up = false, retry = 0, retryTimer, slowTimer, heard = 0, nextId =
 const waiting = new Map(); // other messages, by id
 function connect() {
   clearTimeout(retryTimer);
+  if (out) return;
   if (ws && ws.readyState < 2) return;
   const s = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
   clearTimeout(slowTimer);
@@ -51,6 +52,7 @@ function connect() {
 async function lost(s) {
   if (s !== ws) return;
   ws = null; up = false; clearTimeout(slowTimer);
+  if (out) return;
   for (const w of waiting.values()) w(false);
   waiting.clear();
   clearTimeout(retryTimer);
@@ -72,9 +74,15 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { re
 addEventListener('online', () => { retry = 0; alive(); });
 
 function receive(m) {
+  if (m.t === 'out') { // a grown-up took this person off the list
+    out = true; docs = {}; sent = []; faces = {}; log = null; linked = null; draft = null; screen = 'load';
+    if ($('dlg').open) $('dlg').close();
+    $('sub').textContent = 'Signed out'; note('You’re not in this house any more. A grown-up can let you back in under “Edit people and spots”.', 'Try again'); draw(); return;
+  }
   if (m.t === 'all') {
     up = true; retry = 0; clearTimeout(slowTimer); note('');
-    ({ docs, me: linked, email, push: pushKey, faces } = m);
+    ({ docs, me: linked, email, push: pushKey, faces, asks = [], asked = null } = m);
+    if (!linked && docs['home/main']) { screen = 'home'; draft = null; log = null; if ($('dlg').open) $('dlg').close(); }
     for (const s of sent) transmit(s);
     if (!docs['home/main'] && screen === 'load') edit();
     else if (screen === 'load') screen = 'home';
@@ -83,6 +91,8 @@ function receive(m) {
     draw();
   } else if (m.t === 'faces') {
     ({ faces } = m); draw();
+  } else if (m.t === 'asks') {
+    ({ asks } = m); draw();
   } else if (m.t === 'docs') {
     for (const [p, v] of m.docs) { if (v === null) delete docs[p]; else docs[p] = v; }
     // Someone else finished setting up while this form was open.
@@ -106,7 +116,7 @@ function ask(m) {
 }
 
 let logTimer;
-async function refreshLog() { const x = await ask({ op: 'report' }); if (Array.isArray(x)) { log = x; draw(); } }
+async function refreshLog() { if (!linked) return; const x = await ask({ op: 'report' }); if (Array.isArray(x)) { log = x; draw(); } }
 
 /* ---------- facts ---------- */
 const get = (p) => { for (let i = sent.length - 1; i >= 0; i--) for (const [q, v] of sent[i].docs) if (q === p) return v ?? undefined; return docs[p]; };
@@ -156,6 +166,8 @@ function draw() {
   }
   html($('week'), wk);
   $('tweaks').hidden = !grown();
+  html($('asks'), grown() ? asks.map((a) => { const p = v.person(a.person); return p ? `<div class="askbox"><p><b>${e(a.email)}</b> wants to join as <b>${e(p.name)}</b>, a grown-up.</p><div class="row"><button class="main" data-a="answer" data-v="${e(a.email)}" data-w="1">Let them in</button><button data-a="answer" data-v="${e(a.email)}">No</button></div></div>` : ''; }).join('') : '');
+  $('low').hidden = !mine;
   html($('tweak'), `<p>Checker tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'ck', 'ck', c.id === p.id)).join('')}</div><p>Not home tonight</p><div class="pick">${v.people.map((p) => btn(v, p, 'aw', 'aw', v.isAway(p.id), '#ffe08a')).join('')}</div><div class="pick"><button data-a="off" data-v="${day}" data-w="${v.off ? '' : 1}">${v.off ? 'Night’s back on' : 'Night off for everyone'}</button></div>`);
   html($('score'), `<h2>Scoreboard</h2>${week?.top.length ? `<p>${namesOf(week.top)} ${week.top.length > 1 ? 'are' : 'is'} ahead this week with ${week.top[0].points} points.${week.couch.length ? ` The couch has claimed ${namesOf(week.couch)}.` : ''}</p>` : '<p>Points, the graph and the receipts. It fills in as you finish nights.</p>'}<button class="main" data-a="score">See the scoreboard</button>`);
   html($('phone'), phone(v));
@@ -169,8 +181,10 @@ const giveTo = (v, s, skip) => {
 const tickRow = (s, i, x, act, on, pre) => `<li style="padding:0"><button id="${pre}-${e(s.id)}-${i}" data-a="${act}" data-v="${e(s.id)}" data-w="${i}" aria-pressed="${on}"><i></i><span>${e(x)}</span></button></li>`;
 
 function card(v, c, mine, day) {
-  if (!v.active.length) return '<h2>No spots yet</h2><p>Tap “Edit people and spots” below to add some.</p>';
+  const want = !mine && v.person(asked);
+  if (want) return `<p class="k">Nearly in</p><h2>Waiting for a grown-up</h2><p>Someone who’s already in has to say you’re ${e(want.name)}. Ask them to open the app and tap “Let them in”.</p><p class="sep">Not ${e(want.name)}?</p><div class="give">${v.people.filter((p) => p.id !== asked).map((p) => `<button id="iam-${e(p.id)}" data-a="iam" data-v="${e(p.id)}" style="--c:${color(v, p.id)}">${e(p.name)}</button>`).join('')}</div>`;
   if (!mine) return `<p class="k">You’re signed in as ${e(email)}</p><h2>Which one are you?</h2><div class="give">${v.people.map((p) => `<button id="iam-${e(p.id)}" data-a="iam" data-v="${e(p.id)}" style="--c:${color(v, p.id)}"><span>${face(p.id)}${e(p.name)}</span></button>`).join('')}</div>`;
+  if (!v.active.length) return '<h2>No spots yet</h2><p>A grown-up can add some under “Edit people and spots”.</p>';
   if (v.closed) return `<p class="k">All done</p><h2>The house is asleep</h2><p>You’ll wake up to a clean one. Tomorrow’s checker is <b>${e(v.checker(shift(day, 1)).name)}</b>.</p><div class="row"><button class="main" data-a="score">See the scoreboard</button><button data-a="reopen">Turn the lights back on</button></div>`;
   if (v.off) return `<p class="k">No jobs tonight</p><h2>Night off</h2><p>It doesn’t count for or against anyone.</p>${grown() ? `<div class="row"><button data-a="off" data-v="${day}">Night’s back on</button></div>` : ''}`;
   const boss = mine === c.id, own = v.open.filter((s) => v.item(s.id).who === mine), others = v.open.filter((s) => v.item(s.id).who !== mine);
@@ -286,14 +300,16 @@ function edit() {
   const h = get('home/main');
   draft = h ? { people: h.people.map((p) => ({ ...p })), remind: h.remind, spots: allSpots().sort((a, b) => (a.order || 0) - (b.order || 0)) }
     : { first: true, remind: '19:30', people: [{ id: 'p1', name: '' }, { id: 'p2', name: '' }, { id: 'p3', name: '', kid: true }], spots: START.map(([id, name, done, adult, on], order) => ({ id, name, done, adult: !!adult, on: !!on, order })) };
-  screen = 'edit'; logins = []; draw(); form();
-  if (h) ask({ op: 'logins', as: me() }).then((L) => { if (Array.isArray(L) && screen === 'edit') { logins = L; form(); } });
+  screen = 'edit'; logins = []; removed = []; draw(); form();
+  if (h) ask({ op: 'logins', as: me() }).then((r) => { if (r?.logins && screen === 'edit') { ({ logins, removed } = r); form(); } });
 }
 function form() {
   const first = draft.first;
   $('form').innerHTML = `<h2>${first ? 'Set up your house' : 'People and spots'}</h2>${first ? '<p style="margin-top:8px">You only do this once, and you can change any of it later.</p>' : ''}
   <h3>Who’s in?</h3><p>The checker goes down this list, one person a night.</p>
   ${draft.people.map((p, i) => `<div class="per"><input id="pn${i}" data-f="people.${i}.name" value="${e(p.name)}" placeholder="Name" aria-label="Person ${i + 1} name" maxlength="20" autocomplete="off"><label class="c"><input type="checkbox" id="pk${i}" data-f="people.${i}.kid" ${p.kid ? 'checked' : ''}>Kid</label><button type="button" class="x" data-a="rmp" data-v="${i}" aria-label="Remove ${e(p.name) || 'person ' + (i + 1)}">Remove</button>${logins.filter((l) => l.person === p.id).map((l) => `<p class="lg"><span>${e(l.email)}</span>${l.email === email ? '<span>you</span>' : `<button type="button" data-a="cut" data-v="${e(l.email)}">Disconnect</button>`}</p>`).join('')}</div>`).join('')}
+  ${first ? '' : '<p style="font-size:15px;margin-top:8px">Removing someone signs them out of this house and stops their reminders.</p>'}
+  ${removed.map((r) => `<p class="lg"><span>${e(r.name)} was removed: ${e(r.email)}</span><button type="button" data-a="unblock" data-v="${e(r.email)}">Let back in</button></p>`).join('')}
   ${draft.people.length < 8 ? '<div class="end" style="margin-top:10px"><button type="button" data-a="addp">Add a person</button></div>' : ''}
   <h3>When to remind the checker</h3><p><label for="rem">Every night at this time. Clear it for no nightly reminder.</label></p>
   <input type="time" id="rem" style="margin-top:8px" value="${e(draft.remind)}">
@@ -332,13 +348,15 @@ const item = (id) => get(`nights/${today()}/items/${id}`);
 const act = {
   reload() { location.reload(); },
   me(v) { if (!linked) return act.iam(v); borrowed = v === linked ? null : v; tab.set('lo-as', borrowed); draw(); },
-  async iam(v) { if (await ask({ op: 'iam', person: v })) { linked = v; borrowed = null; tab.set('lo-as', null); draw(); refreshSub(); } else sorry(); },
+  async iam(v) { const r = await ask({ op: 'iam', person: v }); if (r?.asked) { asked = r.asked; draw(); } else if (r) { linked = v; asked = null; borrowed = null; tab.set('lo-as', null); draw(); refreshSub(); } else sorry(); },
   rename() {
     const p = now().person(me());
     $('dlg').innerHTML = `<form id="nf"><h2 id="dlgt"><label for="nn">What should we call you?</label></h2><input id="nn" value="${e(p.name)}" maxlength="20" autocomplete="off"><p id="ne" class="back" role="alert" hidden></p><div class="row"><button class="main">Save</button><button type="button" data-a="shut">Cancel</button></div></form>`;
     $('dlg').showModal(); $('nn').select();
     $('nf').addEventListener('submit', async (ev) => { ev.preventDefault(); if (await ask({ op: 'name', person: p.id, name: $('nn').value })) { $('dlg').close(); return; } $('ne').hidden = false; $('ne').textContent = why || 'That didn’t save. Try it again.'; why = ''; });
   },
+  async answer(v, w) { if (!await ask({ op: 'answer', email: v, yes: !!w, as: me() })) sorry(); },
+  async unblock(v) { if (!await ask({ op: 'unblock', email: v, as: me() })) { sorry(); return; } removed = removed.filter((r) => r.email !== v); form(); toast('They can sign in and pick who they are again.'); },
   async cut(v) { if (!await ask({ op: 'disconnect', email: v, as: me() })) { sorry(); return; } logins = logins.filter((l) => l.email !== v); form(); },
   notme() { linked = null; borrowed = null; tab.set('lo-as', null); draw(); scrollTo(0, 0); },
   fine(v) { setItem(v, { s: 'pass' }); },

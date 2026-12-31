@@ -150,3 +150,4 @@ i.un{background:repeating-linear-gradient(135deg,#ff8a73 0 3px,#0a2d33 3px 5px)!
 .youis{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:14px;font-size:20px}.youis .face{width:52px;height:52px;margin:0}
 .lg{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;font-size:15px;overflow-wrap:anywhere}.lg button{min-height:44px;padding:4px 12px;font-size:15px}
 #nf input{width:100%;min-height:52px;font-size:20px;border:2px solid #9db9b3;border-radius:12px;padding:8px 12px;margin:10px 0 4px;background:#fff}
+.askbox{background:var(--lamp);color:var(--ink);border-radius:18px;padding:16px 18px;margin-bottom:14px;overflow-wrap:anywhere}.askbox button:not(.main){background:#fff}.askbox .main{background:var(--ink);color:#fff}

@@ -19,7 +19,7 @@ export default {
     if (url.pathname === '/api/ping') return new Response('ok', { headers: { ...SECURITY, 'cache-control': 'no-store' } });
     const house = env.HOUSE.get(env.HOUSE.idFromName('home'));
     if (url.pathname.startsWith('/api/face/')) {
-      const f = await house.face(url.pathname.slice(10));
+      const f = await house.face(url.pathname.slice(10), who.email);
       if (!f) return new Response('No picture', { status: 404, headers: SECURITY });
       return new Response(f.body, { headers: { ...SECURITY, 'content-type': f.type, 'cache-control': 'private, max-age=31536000, immutable', 'content-security-policy': "default-src 'none'" } });
     }

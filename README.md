@@ -66,7 +66,7 @@ Reload the app, sign in and set up your house. Later deploys keep these values.
 
 ### 5. On each phone
 
-**Grown-ups go first.** Until a grown-up has signed in and picked their name, a kid could pick it and get grown-up powers. If that happens, another grown-up can disconnect them.
+**A grown-up goes first.** The first one to sign in picks their name and is in. After that, anyone who picks a grown-up has to be let in by a grown-up who's already there. Kids get in right away. Have two grown-ups signed in, so one can always let the other back in.
 
 1. Open the address, sign in, and tap which one you are.
 2. Add it to the home screen. **iPhone:** in Safari, Share > Add to Home Screen. **Android:** in Chrome, menu > Add to Home screen.
@@ -85,13 +85,15 @@ On a shared tablet, sign in once and tap a name at the top to switch who's using
 - **Everyone:** do jobs, be the checker, turn out the lights, change their own name.
 - **Grown-ups only:** edit people and spots, change tonight's checker or who's home, call a night off, and disconnect a login.
 - It goes by the Google login, and the server enforces it. While a grown-up's phone is lent to a kid (their name is picked at the top), those buttons go away.
-- The first time someone signs in they pick who they are. A name that's taken can't be picked, and a kid can't switch by themselves. If someone picked wrong, a grown-up can disconnect that login under **Edit people and spots**.
+- The first time someone signs in they pick who they are, and see only the names until they're in. A name that's taken can't be picked, and a kid can't switch by themselves.
+- If someone picked wrong, a grown-up can **Disconnect** that login under **Edit people and spots**. They can then pick again.
 
 **Photos** are copied from Google when someone signs in, and kept in your Cloudflare account. If they don't appear after you add the `picture` claim, [sign out](#signing-out) and back in.
 
 ## Renaming and removing people
 
 - **Renaming is safe.** Points, receipts, login, reminders and turns all stay with the person. Type the new name over the old one.
+- **Removing someone ends their access.** They're signed out at once, their reminders stop, and they can't come back until a grown-up taps **Let back in**. To keep them off the app's address completely, take their email out of the Cloudflare policy too.
 - **Removing someone and adding them back starts them over.** Their old receipts stay but say "Someone", and they have to pick who they are again. Clearing a name and saving counts as removing them.
 - **Don't swap two names to change the order.** That swaps their history and logins too. To change one night, use **Change tonight only**.
 
@@ -124,6 +126,8 @@ There's no button for it. In the browser where you're signed in, open:
 | A supervised kid's account is refused | Allow third-party apps in Family Link, or use the one-time PIN. |
 | The deploy job fails at the first step | The two GitHub secrets are missing (step 1). |
 | Deploys worked before and now fail with an authentication error | The API token may have expired. Make a new one (step 1). |
+| **Waiting for a grown-up** | A grown-up who's already in has to open the app and tap **Let them in**. |
+| **You're not in this house any more** | That person was removed. A grown-up can tap **Let back in** under **Edit people and spots**. |
 | Someone picked the wrong person | A grown-up can disconnect that login under **Edit people and spots**. |
 
 ## Working on it
