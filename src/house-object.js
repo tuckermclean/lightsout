@@ -1,0 +1,161 @@
+// One Durable Object holds the whole household: it stores the documents, tells every open
+// phone about each change, and sends the notifications.
+import { DurableObject } from 'cloudflare:workers';
+import { view, clean, houseDay, nextAt, shift, isOpen } from '../public/house.js';
+import { cleanSub, newVapidKeys, send } from './push.js';
+
+const KEEP_NIGHTS = 60;
+
+export class House extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS docs (path TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS logins (email TEXT PRIMARY KEY, person TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS subs (endpoint TEXT PRIMARY KEY, body TEXT NOT NULL, person TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+
+  /* ---------- storage ---------- */
+  meta(k, v) {
+    if (v !== undefined) this.sql.exec('INSERT OR REPLACE INTO meta VALUES (?, ?)', k, v);
+    else return this.sql.exec('SELECT v FROM meta WHERE k = ?', k).toArray()[0]?.v;
+  }
+  get(path) { const r = this.sql.exec('SELECT body FROM docs WHERE path = ?', path).toArray()[0]; return r && JSON.parse(r.body); }
+  spots() { return this.sql.exec("SELECT path, body FROM docs WHERE path LIKE 'spots/%'").toArray().map((r) => ({ ...JSON.parse(r.body), id: r.path.slice(6) })); }
+  now() { const h = this.get('home/main'); return h ? view((p) => this.get(p), this.spots(), houseDay(Date.now(), h.tz)) : null; }
+  async vapid() {
+    let v = this.meta('vapid');
+    if (!v) { v = JSON.stringify(await newVapidKeys()); const other = this.meta('vapid'); if (other) v = other; else this.meta('vapid', v); }
+    return JSON.parse(v);
+  }
+
+  /* ---------- phones ---------- */
+  async fetch(request) {
+    const email = request.headers.get('x-email'), exp = +request.headers.get('x-exp');
+    this.meta('origin', new URL(request.url).origin);
+    const vapid = await this.vapid();
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ email, exp });
+    server.send(JSON.stringify({ t: 'all', docs: this.recent(), me: this.personFor(email), email, push: vapid.publicKey }));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  personFor(email) { return this.sql.exec('SELECT person FROM logins WHERE email = ?', email).toArray()[0]?.person ?? null; }
+  recent() {
+    const h = this.get('home/main'), from = h ? shift(houseDay(Date.now(), h.tz), -4) : '';
+    const rows = this.sql.exec("SELECT path, body FROM docs WHERE path NOT LIKE 'nights/%' OR path >= ?", 'nights/' + from).toArray();
+    return Object.fromEntries(rows.map((r) => [r.path, JSON.parse(r.body)]));
+  }
+  expired(ws) {
+    const { exp } = ws.deserializeAttachment() || {};
+    if (exp > Date.now() / 1000) return false;
+    try { ws.close(4401, 'Login expired'); } catch { /* already closed */ }
+    return true;
+  }
+  tellAll(msg) {
+    const s = JSON.stringify(msg);
+    for (const ws of this.ctx.getWebSockets()) { if (this.expired(ws)) continue; try { ws.send(s); } catch { /* closing */ } }
+  }
+
+  async webSocketMessage(ws, raw) {
+    if (this.expired(ws)) return;
+    let m = {};
+    try {
+      if (typeof raw !== 'string' || raw.length > 100_000) throw new Error('too big');
+      m = JSON.parse(raw);
+      await this.handle(ws, m);
+      ws.send(JSON.stringify({ t: 'ok', id: m.id }));
+    } catch (err) {
+      console.warn('refused', m?.op, err.message);
+      try { ws.send(JSON.stringify({ t: 'no', id: m?.id })); } catch { /* closed */ }
+    }
+  }
+  webSocketClose(ws, code) { try { ws.close(code >= 1000 && code < 5000 && ![1005, 1006, 1015].includes(code) ? code : 1000); } catch { /* already closed */ } }
+  webSocketError() {}
+
+  async handle(ws, m) {
+    const { email } = ws.deserializeAttachment();
+    if (m.op === 'put') {
+      if (!Array.isArray(m.docs) || !m.docs.length || m.docs.length > 60) throw new Error('bad batch');
+      const docs = m.docs.map(([p, v]) => [p, clean(p, v)]);
+      const before = this.now();
+      const was = new Map(docs.map(([p]) => [p, this.get(p)]));
+      this.ctx.storage.transactionSync(() => {
+        for (const [p, v] of docs) {
+          if (v === null) this.sql.exec('DELETE FROM docs WHERE path = ?', p);
+          else this.sql.exec('INSERT OR REPLACE INTO docs VALUES (?, ?)', p, JSON.stringify(v));
+        }
+        if (this.sql.exec("SELECT COUNT(*) AS n FROM docs WHERE path LIKE 'spots/%'").one().n > 40) throw new Error('too many spots');
+      });
+      this.tellAll({ t: 'docs', docs });
+      if (docs.some(([p]) => p === 'home/main')) await this.schedule();
+      this.ctx.waitUntil(this.notify(before, docs, was, m.as));
+    } else if (m.op === 'iam') {
+      if (!this.get('home/main')?.people.some((p) => p.id === m.person)) throw new Error('nobody by that id');
+      this.sql.exec('INSERT OR REPLACE INTO logins VALUES (?, ?)', email, m.person);
+    } else if (m.op === 'sub') {
+      const sub = cleanSub(m.sub);
+      if (!this.get('home/main')?.people.some((p) => p.id === m.person)) throw new Error('nobody by that id');
+      if (this.sql.exec('SELECT COUNT(*) AS n FROM subs').one().n >= 30) throw new Error('too many phones');
+      this.sql.exec('INSERT OR REPLACE INTO subs VALUES (?, ?, ?)', sub.endpoint, JSON.stringify(sub), m.person);
+      if (m.hello) this.ctx.waitUntil(this.pushSubs([{ body: JSON.stringify(sub), endpoint: sub.endpoint }], { title: 'Reminders are on', body: 'You’ll hear about your nights and your jobs here.' }));
+    } else if (m.op === 'unsub') {
+      this.sql.exec('DELETE FROM subs WHERE endpoint = ?', String(m.endpoint));
+    } else throw new Error('unknown message');
+  }
+
+  /* ---------- notifications ---------- */
+  async pushSubs(rows, message) {
+    const vapid = { ...(await this.vapid()), subject: this.meta('origin') };
+    await Promise.all(rows.map(async (r) => {
+      try { if (!(await send(JSON.parse(r.body), message, vapid))) this.sql.exec('DELETE FROM subs WHERE endpoint = ?', r.endpoint); }
+      catch (err) { console.warn('push failed', err.message); }
+    }));
+  }
+  /** Sends to one person's phones. Returns how many they have. */
+  async push(person, message) {
+    const rows = this.sql.exec('SELECT endpoint, body FROM subs WHERE person = ?', person).toArray();
+    await this.pushSubs(rows, message);
+    return rows.length;
+  }
+
+  // People hear about jobs once the look-round is finished, in one message, not one per tap.
+  async notify(before, docs, was, as) {
+    const after = this.now();
+    if (!before || !after || before.closed || after.closed) return;
+    const prefix = `nights/${houseDay(Date.now(), after.home.tz)}/items/`;
+    const changed = docs.filter(([p]) => p.startsWith(prefix)).map(([p, v]) => ({ spot: after.active.find((s) => p === prefix + s.id), now: v, was: was.get(p) })).filter((c) => c.spot);
+    if (!changed.length || after.toLook.length) return;
+    const jobs = new Map(), add = (who, spot) => { if (who !== as) jobs.set(who, [...(jobs.get(who) || []), spot.name]); };
+    if (before.toLook.length) for (const s of after.open) add(after.item(s.id).who, s);
+    else for (const c of changed) if (isOpen(c.now) && c.now.s === 'todo' && (!isOpen(c.was) || c.was.who !== c.now.who)) add(c.now.who, c.spot);
+    const out = [...jobs].map(([who, names]) => this.push(who, { title: names.length === 1 ? 'One job for you' : `${names.length} jobs for you`, body: names.join(', ') }));
+    for (const c of changed) if (c.now?.s === 'back' && c.was?.s !== 'back' && c.now.who !== as) out.push(this.push(c.now.who, { title: `${c.spot.name}: nearly there`, body: 'Just the unticked bit left.' }));
+    const boss = after.checker();
+    if (!after.open.length && before.open.length && after.ready.length && boss.id !== as) out.push(this.push(boss.id, { title: 'Ready for your final check', body: after.ready.map((s) => s.name).join(', ') }));
+    await Promise.all(out);
+  }
+
+  /* ---------- nightly reminder ---------- */
+  async schedule() {
+    const h = this.get('home/main');
+    if (h) await this.ctx.storage.setAlarm(nextAt(Date.now(), h.remind || '04:30', h.tz)); // still runs with reminders off, to tidy up
+  }
+  async alarm() {
+    const h = this.get('home/main');
+    if (!h) return;
+    await this.schedule();
+    const day = houseDay(Date.now(), h.tz), v = this.now();
+    const old = shift(day, -KEEP_NIGHTS);
+    this.sql.exec("DELETE FROM docs WHERE path LIKE 'nights/%' AND path < ?", 'nights/' + old);
+    if (!h.remind || v.closed || !v.active.length || this.meta('reminded') === day) return;
+    this.meta('reminded', day); // an alarm can run twice
+    const boss = v.checker();
+    const n = await this.push(boss.id, { title: 'You’re the checker tonight', body: 'Have a look round and hand out the jobs.' });
+    // A checker with no phone signed up, such as a kid, still needs someone to know.
+    if (!n) await this.pushSubs(this.sql.exec('SELECT endpoint, body FROM subs').toArray(), { title: `${boss.name} is the checker tonight`, body: 'Time for the look round.' });
+  }
+}

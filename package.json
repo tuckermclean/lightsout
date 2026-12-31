@@ -1,0 +1,21 @@
+{
+  "name": "lightsout",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 'test/*.test.js'",
+    "dev": "node test/dev.js",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@block65/webcrypto-web-push": "^2.0.0",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "miniflare": "^5.20261217.1",
+    "wrangler": "^4.177.0"
+  }
+}

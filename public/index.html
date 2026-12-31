@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lights out</title>
+<meta name="description" content="A nightly house check that takes turns.">
+<meta name="theme-color" content="#0f3f46">
+<meta name="robots" content="noindex">
+<!-- use-credentials: the manifest sits behind the login too -->
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="stylesheet" href="/style.css">
+</head><body>
+
+<div class="band first"><div class="in">
+<header class="top"><div><h1>Lights out</h1><p id="sub">Loading your house</p></div><div id="who" role="group" aria-label="Who is holding this"></div></header>
+<div id="note" role="status" hidden></div>
+<main class="stage" id="tonight" hidden>
+
+<section class="home" aria-label="The house tonight">
+<svg viewBox="0 0 500 128" aria-hidden="true"><g id="moon"><circle cx="58" cy="40" r="24" fill="#ffe9b0"/><circle cx="68" cy="33" r="21" fill="#0f3f46"/></g><g fill="#d9f3e6"><circle cx="130" cy="22" r="2"/><circle cx="24" cy="92" r="2"/><circle cx="452" cy="30" r="2.5"/><circle cx="478" cy="78" r="2"/><circle cx="180" cy="12" r="1.5"/></g><path d="M352 28h40v70h-40z" fill="#a93c2d"/><path d="M378 28h14v70h-14z" fill="#8c3024"/><path d="M346 20h52v12h-52z" fill="#fff3e6"/><path d="M250 14 488 128H12z" fill="#7c2a2c"/><path d="M250 14 488 128H300z" fill="#642023"/><circle cx="250" cy="82" r="20" fill="#fff3e6"/><circle id="attic" cx="250" cy="82" r="15" fill="#ffd573"/><path d="M248.500 67h3v30h-3zM235 80.500h30v3h-30z" fill="#fff3e6"/></svg>
+<div id="wins"></div><div class="foot"><div class="door"></div></div><div class="grass"></div>
+</section>
+
+<section id="card" aria-live="polite"></section>
+</main></div></div>
+
+<div class="band low" id="low" hidden><div class="in cols">
+<section><h2>Whose night is it</h2><div id="week"></div><p class="hint" style="margin-top:10px">A filled lamp-yellow circle is a night the house went to sleep. Missed one? It just stays blank and the turn moves on.</p></section>
+<section><h2>Change tonight only</h2><div id="tweak"></div><button id="edit" data-a="edit">Edit people and spots</button></section>
+<section id="phone"></section>
+<section><h2>The deal</h2><ol class="deal">
+<li><b>Look.</b> The checker walks the whole house and taps “fine” or hands the spot to someone, themselves included.</li>
+<li><b>Do.</b> Everyone does only the job on their screen, one at a time.</li>
+<li><b>Final check.</b> The checker looks again and turns out the lights.</li>
+<li>“Done” is only what the list says. If it’s not on the list, you can’t be sent back for it. Add it for tomorrow instead.</li>
+<li>Whose mess it was doesn’t matter. The app decides who the checker is, so nobody has to nag.</li></ol></section>
+</div></div>
+
+<div class="band" id="setup" hidden><form id="form" novalidate></form></div>
+<dialog id="dlg" aria-labelledby="dlgt"></dialog>
+<div id="toast" role="alert" hidden></div>
+
+<script type="module" src="/app.js"></script>
+</body></html>
